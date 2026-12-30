@@ -281,11 +281,27 @@ bool LiveDepthScanner::sample(XrSpace space, XrTime displayTime) {
     info.space = space;
     info.displayTime = displayTime;
     XrEnvironmentDepthImageMETA image{XR_TYPE_ENVIRONMENT_DEPTH_IMAGE_META};
+    // Both nested output structures require their own type/next headers,
+    // even though point reconstruction currently uses only the left eye.
+    for (auto& view : image.views) {
+        view.type = XR_TYPE_ENVIRONMENT_DEPTH_IMAGE_VIEW_META;
+        view.next = nullptr;
+    }
     const XrResult result = acquire_(provider_, &info, &image);
     // XR_ENVIRONMENT_DEPTH_NOT_AVAILABLE_META is a positive status, not data!
-    if (result != XR_SUCCESS || image.swapchainIndex >= textures_.size()) {
+    if (result != XR_SUCCESS) {
+        if (++failures_ == 1 || failures_ % 20 == 0) {
+            const char* reason = result == XR_ENVIRONMENT_DEPTH_NOT_AVAILABLE_META
+                ? "XR_ENVIRONMENT_DEPTH_NOT_AVAILABLE_META"
+                : result == XR_ERROR_VALIDATION_FAILURE
+                    ? "XR_ERROR_VALIDATION_FAILURE" : "unexpected result";
+            LOGW("Live depth acquire: %s (%d)", reason, (int)result);
+        }
+        return false;
+    }
+    if (image.swapchainIndex >= textures_.size()) {
         if (++failures_ == 1 || failures_ % 20 == 0)
-            LOGW("Live depth image not available: %d, index=%u", (int)result, image.swapchainIndex);
+            LOGW("Live depth invalid swapchain index: %u (count=%zu)", image.swapchainIndex, textures_.size());
         return false;
     }
     if (!readTexture(textures_[image.swapchainIndex], 0)) return false;
