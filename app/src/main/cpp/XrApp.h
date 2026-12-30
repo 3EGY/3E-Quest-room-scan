@@ -19,6 +19,7 @@
 #include <vector>
 
 #include "Player.h"
+#include "Passthrough.h"
 #include "Renderer.h"
 #include "RoomMeshLoader.h"
 
@@ -68,6 +69,7 @@ private:
 
     void handleSessionStateChanged(const XrEventDataSessionStateChanged& stateChanged);
     void updateSceneMesh(XrTime displayTime);
+    void updateDisplayMode();
 
     android_app* app_ = nullptr;
 
@@ -95,6 +97,9 @@ private:
     bool sceneExtension_ = false;
     bool triangleMeshExtension_ = false;
     bool roomMeshExtension_ = false;
+    bool passthroughExtension_ = false;
+    bool wantPassthrough_ = true;
+    MeshDisplayMode meshDisplayMode_ = MeshDisplayMode::Wireframe;
 
     uint32_t viewCount_ = 0;
     std::vector<XrViewConfigurationView> viewConfigs_;
@@ -103,6 +108,7 @@ private:
     int64_t depthFormat_ = 0;
 
     Renderer renderer_;
+    Passthrough passthrough_;
     RoomMeshLoader roomMesh_;
     Player player_;
     GpuMesh sceneMesh_;

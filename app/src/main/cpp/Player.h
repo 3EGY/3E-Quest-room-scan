@@ -37,6 +37,8 @@ public:
     const Hand& left() const { return left_; }
     const Hand& right() const { return right_; }
     bool inputActive() const { return inputActive_; }
+    bool passthroughPressed() const { return passthroughPressed_; }
+    bool displayModePressed() const { return displayModePressed_; }
 
 private:
     bool createActions();
@@ -52,6 +54,8 @@ private:
     XrAction rightAimAction_ = XR_NULL_HANDLE;
     XrAction leftTriggerAction_ = XR_NULL_HANDLE;
     XrAction rightTriggerAction_ = XR_NULL_HANDLE;
+    XrAction passthroughAction_ = XR_NULL_HANDLE;
+    XrAction displayModeAction_ = XR_NULL_HANDLE;
 
     XrPath leftHandPath_ = XR_NULL_PATH;
     XrPath rightHandPath_ = XR_NULL_PATH;
@@ -63,4 +67,6 @@ private:
     Hand left_{};
     Hand right_{};
     bool inputActive_ = false;
+    bool passthroughPressed_ = false;
+    bool displayModePressed_ = false;
 };

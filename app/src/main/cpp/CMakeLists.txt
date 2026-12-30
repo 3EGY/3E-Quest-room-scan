@@ -43,6 +43,7 @@ add_library(neon_room SHARED
     main.cpp
     XrApp.cpp
     Player.cpp
+    Passthrough.cpp
     RoomMeshLoader.cpp
     Renderer.cpp
     AndroidPermissions.cpp

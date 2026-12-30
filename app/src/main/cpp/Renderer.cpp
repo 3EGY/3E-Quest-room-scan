@@ -18,9 +18,11 @@ layout(location = 1) in vec3 aColor;
 uniform mat4 uViewProjection;
 
 out vec3 vColor;
+out highp vec3 vPosition;
 
 void main() {
     vColor = aColor;
+    vPosition = aPosition;
     gl_Position = uViewProjection * vec4(aPosition, 1.0);
 }
 )";
@@ -29,14 +31,24 @@ const char* kFragmentShader = R"(#version 300 es
 precision mediump float;
 
 in vec3 vColor;
+in highp vec3 vPosition;
 
 uniform float uPulse;
 uniform float uAlpha;
+uniform float uShade;
 
 out vec4 fragColor;
 
 void main() {
-    fragColor = vec4(vColor * uPulse, uAlpha);
+    // Directional shading for solid triangles; wireframe remains emissive.
+    float light = 1.0;
+    if (uShade > 0.5) {
+        highp vec3 n = cross(dFdx(vPosition), dFdy(vPosition));
+        highp float len = length(n);
+        if (len > 0.000001)
+            light = 0.45 + 0.55 * abs(dot(n / len, normalize(vec3(0.4, 0.8, 0.3))));
+    }
+    fragColor = vec4(vColor * uPulse * light, uAlpha);
 }
 )";
 
@@ -200,6 +212,7 @@ bool Renderer::compileProgram() {
     viewProjectionLocation_ = glGetUniformLocation(program_, "uViewProjection");
     pulseLocation_ = glGetUniformLocation(program_, "uPulse");
     alphaLocation_ = glGetUniformLocation(program_, "uAlpha");
+    shadeLocation_ = glGetUniformLocation(program_, "uShade");
     return true;
 }
 
@@ -321,7 +334,8 @@ void Renderer::destroyMesh(GpuMesh& target) {
 }
 
 void Renderer::drawEye(GLuint colorTexture, int32_t width, int32_t height, const GpuMesh& mesh,
-                       const float* viewProjection, float timeSeconds) {
+                       const float* viewProjection, float timeSeconds,
+                       MeshDisplayMode mode, bool passthrough) {
     if (display_ == EGL_NO_DISPLAY || context_ == EGL_NO_CONTEXT) {
         return;
     }
@@ -336,10 +350,14 @@ void Renderer::drawEye(GLuint colorTexture, int32_t width, int32_t height, const
     glBindFramebuffer(GL_FRAMEBUFFER, framebufferFor(colorTexture));
     glViewport(0, 0, width, height);
     glDisable(GL_SCISSOR_TEST);
-    glClearColor(0.01f, 0.01f, 0.03f, 1.0f);
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    glDepthMask(GL_TRUE);
+    // Transparent black exposes the system passthrough layer behind the eyes.
+    if (passthrough) glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+    else glClearColor(0.01f, 0.01f, 0.03f, 1.0f);
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
 
-    if (!mesh.valid() || program_ == 0) {
+    if (mode == MeshDisplayMode::Hidden || !mesh.valid() || program_ == 0) {
         glBindFramebuffer(GL_FRAMEBUFFER, 0);
         return;
     }
@@ -355,26 +373,49 @@ void Renderer::drawEye(GLuint colorTexture, int32_t width, int32_t height, const
     glEnable(GL_DEPTH_TEST);
     glDepthMask(GL_TRUE);
     glEnable(GL_BLEND);
-    glBlendFunc(GL_SRC_ALPHA, GL_ONE);
+    // Straight-alpha shader output is blended into a PREMULTIPLIED-alpha
+    // swapchain. The OpenXR compositor then places it above real-world imagery.
+    glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA,
+                        GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
 
-    // Dim filled surface so the walls read as volumes.
-    if (mesh.triangleIndexCount > 0) {
+    const bool filled = (mode == MeshDisplayMode::Solid || mode == MeshDisplayMode::Both);
+    const bool lines = (mode == MeshDisplayMode::Wireframe || mode == MeshDisplayMode::Both ||
+                        (mode == MeshDisplayMode::Solid && mesh.triangleIndexCount == 0));
+
+    // Build nearest-surface depth first. Hidden triangles do not color the
+    // room, and wireframe no longer exposes the mesh on the far side of walls.
+    if (mesh.triangleIndexCount > 0 && (filled || lines)) {
         glEnable(GL_POLYGON_OFFSET_FILL);
         glPolygonOffset(1.0f, 1.0f);
-        glUniform1f(alphaLocation_, 0.18f);
         glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, mesh.triangleIndexBuffer);
+        glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
+        glUniform1f(shadeLocation_, 0.0f);
+        glUniform1f(alphaLocation_, 1.0f);
         glDrawElements(GL_TRIANGLES, mesh.triangleIndexCount, GL_UNSIGNED_INT, nullptr);
+        glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+        if (filled) {
+            // The same depth test now allows only the nearest fragments. In MR,
+            // surfaces remain partially transparent for comparing alignment.
+            glDepthMask(GL_FALSE);
+            const float opacity = passthrough
+                ? (mode == MeshDisplayMode::Both ? 0.22f : 0.42f)
+                : (mode == MeshDisplayMode::Both ? 0.24f : 1.0f);
+            glUniform1f(alphaLocation_, opacity);
+            glUniform1f(shadeLocation_, 1.0f);
+            glDrawElements(GL_TRIANGLES, mesh.triangleIndexCount, GL_UNSIGNED_INT, nullptr);
+        }
         glDisable(GL_POLYGON_OFFSET_FILL);
     }
 
-    // Bright wireframe edges on top.
-    if (mesh.lineIndexCount > 0) {
+    if (lines && mesh.lineIndexCount > 0) {
+        glUniform1f(shadeLocation_, 0.0f);
         glUniform1f(alphaLocation_, 1.0f);
         glLineWidth(1.0f);
         glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, mesh.lineIndexBuffer);
         glDrawElements(GL_LINES, mesh.lineIndexCount, GL_UNSIGNED_INT, nullptr);
     }
 
+    glDepthMask(GL_TRUE);
     glDisable(GL_BLEND);
     glBindVertexArray(0);
     glUseProgram(0);

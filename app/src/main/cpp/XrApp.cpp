@@ -73,6 +73,16 @@ bool XrApp::initialize(android_app* app) {
     roomMesh_.initialize(instance_, session_, roomMeshExtension_, triangleMeshExtension_,
                          sceneQueryExtension_, sceneDiscoveryExtension_);
 
+    if (passthroughExtension_ && (colorFormat_ == GL_RGBA8 || colorFormat_ == GL_SRGB8_ALPHA8)) {
+        if (!passthrough_.initialize(instance_, systemId_, session_)) {
+            LOGW("Passthrough unavailable; normal VR stays active");
+            wantPassthrough_ = false;
+        }
+    } else {
+        LOGW("Passthrough extension or alpha-capable swapchain unavailable; using VR");
+        wantPassthrough_ = false;
+    }
+
     // Input is optional: the scene still renders without controllers.
     if (!player_.initialize(instance_, session_, referenceSpace_)) {
         LOGW("Controller input unavailable; continuing without it.");
@@ -87,6 +97,7 @@ void XrApp::shutdown() {
     // Order matters: destroy GL objects while the context is current, then the
     // session objects, then the instance, then the EGL context.
     if (session_ != XR_NULL_HANDLE) {
+        passthrough_.shutdown();
         roomMesh_.shutdown();
         player_.shutdown();
 
@@ -208,6 +219,7 @@ bool XrApp::createInstance() {
         bool* present;
     };
     const OptionalExtension optionalExtensions[] = {
+        {XR_FB_PASSTHROUGH_EXTENSION_NAME, &passthroughExtension_},
         {XR_FB_SPATIAL_ENTITY_EXTENSION_NAME, &spatialEntityExtension_},
         {XR_FB_SPATIAL_ENTITY_QUERY_EXTENSION_NAME, &sceneQueryExtension_},
         {XR_META_SPATIAL_ENTITY_DISCOVERY_EXTENSION_NAME, &sceneDiscoveryExtension_},
@@ -246,7 +258,23 @@ bool XrApp::createInstance() {
     createInfo.enabledExtensionCount = static_cast<uint32_t>(enabledExtensionPointers_.size());
     createInfo.enabledExtensionNames = enabledExtensionPointers_.data();
 
-    const XrResult result = xrCreateInstance(&createInfo, &instance_);
+    XrResult result = xrCreateInstance(&createInfo, &instance_);
+    if (XR_FAILED(result) && passthroughExtension_) {
+        // A runtime may advertise an optional feature but reject its use. Retry
+        // with precisely the proven scene extensions, without passthrough.
+        LOGW("xrCreateInstance with passthrough failed: %d; retrying normal VR", (int)result);
+        passthroughExtension_ = false;
+        instance_ = XR_NULL_HANDLE;
+        enabledExtensionNames_.erase(
+            std::remove(enabledExtensionNames_.begin(), enabledExtensionNames_.end(),
+                        XR_FB_PASSTHROUGH_EXTENSION_NAME), enabledExtensionNames_.end());
+        enabledExtensionPointers_.clear();
+        for (const auto& name : enabledExtensionNames_)
+            enabledExtensionPointers_.push_back(name.c_str());
+        createInfo.enabledExtensionCount = static_cast<uint32_t>(enabledExtensionPointers_.size());
+        createInfo.enabledExtensionNames = enabledExtensionPointers_.data();
+        result = xrCreateInstance(&createInfo, &instance_);
+    }
     if (XR_FAILED(result)) {
         LOGE("xrCreateInstance failed: %d", static_cast<int>(result));
         return false;
@@ -476,6 +504,21 @@ void XrApp::pollEvents() {
                 LOGI("Reference space change pending (recentring)");
                 break;
 
+            case XR_TYPE_EVENT_DATA_PASSTHROUGH_STATE_CHANGED_FB: {
+                const auto* changed = reinterpret_cast<const XrEventDataPassthroughStateChangedFB*>(&event);
+                passthrough_.handleStateChange(changed->flags);
+                if (!passthrough_.active() &&
+                    (changed->flags & (XR_PASSTHROUGH_STATE_CHANGED_REINIT_REQUIRED_BIT_FB |
+                                       XR_PASSTHROUGH_STATE_CHANGED_NON_RECOVERABLE_ERROR_BIT_FB |
+                                       XR_PASSTHROUGH_STATE_CHANGED_RECOVERABLE_ERROR_BIT_FB)) != 0) {
+                    wantPassthrough_ = false;
+                    if (meshDisplayMode_ == MeshDisplayMode::Hidden)
+                        meshDisplayMode_ = MeshDisplayMode::Wireframe;
+                    LOGW("Passthrough interrupted; VR fallback. A can retry if supported.");
+                }
+                break;
+            }
+
             case XR_TYPE_EVENT_DATA_SPACE_QUERY_RESULTS_AVAILABLE_FB:
             case XR_TYPE_EVENT_DATA_SPACE_QUERY_COMPLETE_FB:
             case XR_TYPE_EVENT_DATA_SPACE_DISCOVERY_RESULTS_AVAILABLE_META:
@@ -514,6 +557,7 @@ void XrApp::handleSessionStateChanged(const XrEventDataSessionStateChanged& stat
 
         case XR_SESSION_STATE_STOPPING: {
             if (sessionRunning_) {
+                passthrough_.setEnabled(false);
                 sessionRunning_ = false;
                 xrEndSession(session_);
                 LOGI("Session stopped");
@@ -562,6 +606,41 @@ void XrApp::updateSceneMesh(XrTime displayTime) {
     sceneMeshDirty_ = false;
 }
 
+void XrApp::updateDisplayMode() {
+    if (sessionState_ != XR_SESSION_STATE_FOCUSED) return;
+
+    if (player_.passthroughPressed()) {
+        if (!passthrough_.available()) {
+            LOGW("A pressed: passthrough is not available");
+        } else {
+            wantPassthrough_ = !wantPassthrough_;
+        }
+    }
+    // Start only after a stereo frame has already proven the ordinary VR path.
+    if (hasSubmittedFrame_ && wantPassthrough_ != passthrough_.active()) {
+        if (!passthrough_.setEnabled(wantPassthrough_)) {
+            LOGW("Passthrough start failed; keeping VR. Press A to retry.");
+            wantPassthrough_ = false;
+        }
+    }
+    if (player_.displayModePressed()) {
+        switch (meshDisplayMode_) {
+            case MeshDisplayMode::Wireframe: meshDisplayMode_ = MeshDisplayMode::Solid; break;
+            case MeshDisplayMode::Solid: meshDisplayMode_ = MeshDisplayMode::Both; break;
+            case MeshDisplayMode::Both:
+                meshDisplayMode_ = passthrough_.active() ? MeshDisplayMode::Hidden : MeshDisplayMode::Wireframe;
+                break;
+            case MeshDisplayMode::Hidden: meshDisplayMode_ = MeshDisplayMode::Wireframe; break;
+        }
+        const char* mode = meshDisplayMode_ == MeshDisplayMode::Wireframe ? "Wireframe"
+            : meshDisplayMode_ == MeshDisplayMode::Solid ? "Solid"
+            : meshDisplayMode_ == MeshDisplayMode::Both ? "Both" : "Room only";
+        LOGI("Mesh display: %s", mode);
+    }
+    if (!passthrough_.active() && meshDisplayMode_ == MeshDisplayMode::Hidden)
+        meshDisplayMode_ = MeshDisplayMode::Wireframe;
+}
+
 void XrApp::renderFrame() {
     // Wait/begin/end frames in every running session state. Skip actual
     // drawing when the runtime returns shouldRender == XR_FALSE.
@@ -594,8 +673,9 @@ void XrApp::renderFrame() {
 
     std::vector<XrCompositionLayerProjectionView> projectionViews(viewCount_);
     XrCompositionLayerProjection projectionLayer{XR_TYPE_COMPOSITION_LAYER_PROJECTION};
-    const XrCompositionLayerBaseHeader* layers[1] = {
-        reinterpret_cast<const XrCompositionLayerBaseHeader*>(&projectionLayer)};
+    XrCompositionLayerPassthroughFB passthroughLayer{XR_TYPE_COMPOSITION_LAYER_PASSTHROUGH_FB};
+    const XrCompositionLayerBaseHeader* layers[2] = {};
+    uint32_t layerCount = 0;
     bool submitted = false;
 
     if (frameState.shouldRender == XR_TRUE && viewCount_ > 0) {
@@ -619,6 +699,7 @@ void XrApp::renderFrame() {
         if (posesValid) {
             player_.setHeadPose(views[0].pose);
             player_.sync(frameState.predictedDisplayTime);
+            updateDisplayMode();
             updateSceneMesh(frameState.predictedDisplayTime);
 
             const float timeSeconds =
@@ -651,8 +732,12 @@ void XrApp::renderFrame() {
                 const Mat4 projection = Mat4Perspective(views[eye].fov, 0.05f, 100.0f);
                 const Mat4 viewProjection = Mat4Multiply(projection, view);
 
+                // While loading, MR shows only the real room, never a fake grid/cube.
+                const MeshDisplayMode visibleMode = passthrough_.active() && usingFallback_
+                    ? MeshDisplayMode::Hidden : meshDisplayMode_;
                 renderer_.drawEye(swapchain.textures[imageIndex], swapchain.width,
-                                  swapchain.height, sceneMesh_, viewProjection.m, timeSeconds);
+                                  swapchain.height, sceneMesh_, viewProjection.m, timeSeconds,
+                                  visibleMode, passthrough_.active());
 
                 XrSwapchainImageReleaseInfo releaseInfo{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
                 if (XR_FAILED(xrReleaseSwapchainImage(swapchain.handle, &releaseInfo))) {
@@ -680,14 +765,33 @@ void XrApp::renderFrame() {
         }
     }
 
+    // Passthrough is the background layer, followed by the premultiplied eye
+    // textures. Submit the background even if head tracking is temporarily lost.
+    if (frameState.shouldRender == XR_TRUE && passthrough_.active()) {
+        passthroughLayer.layerHandle = passthrough_.layer();
+        passthroughLayer.space = XR_NULL_HANDLE;
+        passthroughLayer.flags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
+        layers[layerCount++] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&passthroughLayer);
+        projectionLayer.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
+    }
+    if (submitted)
+        layers[layerCount++] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&projectionLayer);
+
     XrFrameEndInfo endInfo{XR_TYPE_FRAME_END_INFO};
     endInfo.displayTime = frameState.predictedDisplayTime;
     endInfo.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
-    endInfo.layerCount = submitted ? 1 : 0;
-    endInfo.layers = submitted ? layers : nullptr;
+    endInfo.layerCount = layerCount;
+    endInfo.layers = layerCount ? layers : nullptr;
     const XrResult endResult = xrEndFrame(session_, &endInfo);
     if (XR_FAILED(endResult)) {
         LOGE("xrEndFrame failed: %d", static_cast<int>(endResult));
+        if (passthrough_.active()) {
+            LOGW("Compositing with passthrough failed; reverting to VR");
+            passthrough_.setEnabled(false);
+            wantPassthrough_ = false;
+            if (meshDisplayMode_ == MeshDisplayMode::Hidden)
+                meshDisplayMode_ = MeshDisplayMode::Wireframe;
+        }
     } else if (submitted && !hasSubmittedFrame_) {
         hasSubmittedFrame_ = true;
         LOGI("First stereo frame submitted successfully");

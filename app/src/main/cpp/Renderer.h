@@ -15,6 +15,8 @@
 
 #include "RoomMeshLoader.h"
 
+enum class MeshDisplayMode { Wireframe, Solid, Both, Hidden };
+
 struct GpuMesh {
     GLuint vao = 0;
     GLuint vertexBuffer = 0;
@@ -51,7 +53,8 @@ public:
 
     // Draws the scene into one swapchain image (colour texture).
     void drawEye(GLuint colorTexture, int32_t width, int32_t height, const GpuMesh& mesh,
-                 const float* viewProjection, float timeSeconds);
+                 const float* viewProjection, float timeSeconds,
+                 MeshDisplayMode mode, bool passthrough);
 
 private:
     bool compileProgram();
@@ -67,6 +70,7 @@ private:
     GLint viewProjectionLocation_ = -1;
     GLint pulseLocation_ = -1;
     GLint alphaLocation_ = -1;
+    GLint shadeLocation_ = -1;
 
     GLuint depthRenderbuffer_ = 0;
     int32_t depthWidth_ = 0;

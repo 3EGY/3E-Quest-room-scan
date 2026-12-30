@@ -97,18 +97,33 @@ bool Player::createActions() {
         return XR_SUCCEEDED(xrCreateAction(actionSet_, &info, &action));
     };
 
+    auto createButtonAction = [this](const char* name, const char* localizedName,
+                                     XrPath subaction, XrAction& action) {
+        XrActionCreateInfo info{XR_TYPE_ACTION_CREATE_INFO};
+        std::strncpy(info.actionName, name, XR_MAX_ACTION_NAME_SIZE - 1);
+        std::strncpy(info.localizedActionName, localizedName, XR_MAX_LOCALIZED_ACTION_NAME_SIZE - 1);
+        info.actionType = XR_ACTION_TYPE_BOOLEAN_INPUT;
+        info.countSubactionPaths = 1;
+        info.subactionPaths = &subaction;
+        return XR_SUCCEEDED(xrCreateAction(actionSet_, &info, &action));
+    };
+
     if (!createPoseAction("aim_left", "Left aim pose", leftHandPath_, leftAimAction_) ||
         !createPoseAction("aim_right", "Right aim pose", rightHandPath_, rightAimAction_) ||
         !createFloatAction("trigger_left", "Left trigger", leftHandPath_, leftTriggerAction_) ||
         !createFloatAction("trigger_right", "Right trigger", rightHandPath_,
-                           rightTriggerAction_)) {
+                           rightTriggerAction_) ||
+        !createButtonAction("toggle_passthrough", "Toggle MR / VR",
+                            rightHandPath_, passthroughAction_) ||
+        !createButtonAction("mesh_display_mode", "Change mesh display",
+                            leftHandPath_, displayModeAction_)) {
         LOGE("xrCreateAction failed");
         return false;
     }
 
     // Oculus Touch controller bindings. Failure only means the profile is not
     // present (for example on a headset without tracked controllers).
-    XrActionSuggestedBinding bindings[4] = {};
+    XrActionSuggestedBinding bindings[6] = {};
     bindings[0].action = leftAimAction_;
     bindings[0].binding = ToPath(instance_, "/user/hand/left/input/aim/pose");
     bindings[1].action = rightAimAction_;
@@ -117,12 +132,16 @@ bool Player::createActions() {
     bindings[2].binding = ToPath(instance_, "/user/hand/left/input/trigger/value");
     bindings[3].action = rightTriggerAction_;
     bindings[3].binding = ToPath(instance_, "/user/hand/right/input/trigger/value");
+    bindings[4].action = passthroughAction_;
+    bindings[4].binding = ToPath(instance_, "/user/hand/right/input/a/click");
+    bindings[5].action = displayModeAction_;
+    bindings[5].binding = ToPath(instance_, "/user/hand/left/input/x/click");
 
     XrInteractionProfileSuggestedBinding suggested{
         XR_TYPE_INTERACTION_PROFILE_SUGGESTED_BINDING};
     suggested.interactionProfile = ToPath(instance_, kTouchProfile);
     suggested.suggestedBindings = bindings;
-    suggested.countSuggestedBindings = 4;
+    suggested.countSuggestedBindings = 6;
     const XrResult suggestResult = xrSuggestInteractionProfileBindings(instance_, &suggested);
     if (XR_FAILED(suggestResult)) {
         LOGW("xrSuggestInteractionProfileBindings failed: %d", static_cast<int>(suggestResult));
@@ -169,6 +188,10 @@ void Player::shutdown() {
     rightAimAction_ = XR_NULL_HANDLE;
     leftTriggerAction_ = XR_NULL_HANDLE;
     rightTriggerAction_ = XR_NULL_HANDLE;
+    passthroughAction_ = XR_NULL_HANDLE;
+    displayModeAction_ = XR_NULL_HANDLE;
+    passthroughPressed_ = false;
+    displayModePressed_ = false;
     instance_ = XR_NULL_HANDLE;
     session_ = XR_NULL_HANDLE;
     referenceSpace_ = XR_NULL_HANDLE;
@@ -176,6 +199,8 @@ void Player::shutdown() {
 }
 
 void Player::sync(XrTime displayTime) {
+    passthroughPressed_ = false;
+    displayModePressed_ = false;
     if (!inputActive_ || session_ == XR_NULL_HANDLE) {
         return;
     }
@@ -184,7 +209,7 @@ void Player::sync(XrTime displayTime) {
     XrActionsSyncInfo syncInfo{XR_TYPE_ACTIONS_SYNC_INFO};
     syncInfo.countActiveActionSets = 1;
     syncInfo.activeActionSets = &activeActionSet;
-    if (XR_FAILED(xrSyncActions(session_, &syncInfo))) {
+    if (xrSyncActions(session_, &syncInfo) != XR_SUCCESS) {
         return;
     }
 
@@ -220,6 +245,18 @@ void Player::sync(XrTime displayTime) {
             hand.triggerPressed = triggerState.currentState > 0.5f;
         }
     };
+
+    auto pressed = [this](XrAction action, XrPath subaction) {
+        XrActionStateGetInfo info{XR_TYPE_ACTION_STATE_GET_INFO};
+        info.action = action;
+        info.subactionPath = subaction;
+        XrActionStateBoolean state{XR_TYPE_ACTION_STATE_BOOLEAN};
+        return XR_SUCCEEDED(xrGetActionStateBoolean(session_, &info, &state)) &&
+               state.isActive == XR_TRUE && state.changedSinceLastSync == XR_TRUE &&
+               state.currentState == XR_TRUE;
+    };
+    passthroughPressed_ = pressed(passthroughAction_, rightHandPath_);
+    displayModePressed_ = pressed(displayModeAction_, leftHandPath_);
 
     updateHand(leftAimAction_, leftHandPath_, leftTriggerAction_, leftSpace_, left_);
     updateHand(rightAimAction_, rightHandPath_, rightTriggerAction_, rightSpace_, right_);
