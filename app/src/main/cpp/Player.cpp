@@ -116,14 +116,16 @@ bool Player::createActions() {
         !createButtonAction("toggle_passthrough", "Toggle MR / VR",
                             rightHandPath_, passthroughAction_) ||
         !createButtonAction("mesh_display_mode", "Change mesh display",
-                            leftHandPath_, displayModeAction_)) {
+                            leftHandPath_, displayModeAction_) ||
+        !createButtonAction("scan_room", "Scan room", rightHandPath_, scanAction_) ||
+        !createButtonAction("reload_room", "Reload room", leftHandPath_, reloadAction_)) {
         LOGE("xrCreateAction failed");
         return false;
     }
 
     // Oculus Touch controller bindings. Failure only means the profile is not
     // present (for example on a headset without tracked controllers).
-    XrActionSuggestedBinding bindings[6] = {};
+    XrActionSuggestedBinding bindings[8] = {};
     bindings[0].action = leftAimAction_;
     bindings[0].binding = ToPath(instance_, "/user/hand/left/input/aim/pose");
     bindings[1].action = rightAimAction_;
@@ -136,12 +138,16 @@ bool Player::createActions() {
     bindings[4].binding = ToPath(instance_, "/user/hand/right/input/a/click");
     bindings[5].action = displayModeAction_;
     bindings[5].binding = ToPath(instance_, "/user/hand/left/input/x/click");
+    bindings[6].action = scanAction_;
+    bindings[6].binding = ToPath(instance_, "/user/hand/right/input/b/click");
+    bindings[7].action = reloadAction_;
+    bindings[7].binding = ToPath(instance_, "/user/hand/left/input/y/click");
 
     XrInteractionProfileSuggestedBinding suggested{
         XR_TYPE_INTERACTION_PROFILE_SUGGESTED_BINDING};
     suggested.interactionProfile = ToPath(instance_, kTouchProfile);
     suggested.suggestedBindings = bindings;
-    suggested.countSuggestedBindings = 6;
+    suggested.countSuggestedBindings = 8;
     const XrResult suggestResult = xrSuggestInteractionProfileBindings(instance_, &suggested);
     if (XR_FAILED(suggestResult)) {
         LOGW("xrSuggestInteractionProfileBindings failed: %d", static_cast<int>(suggestResult));
@@ -190,6 +196,10 @@ void Player::shutdown() {
     rightTriggerAction_ = XR_NULL_HANDLE;
     passthroughAction_ = XR_NULL_HANDLE;
     displayModeAction_ = XR_NULL_HANDLE;
+    scanAction_ = XR_NULL_HANDLE;
+    reloadAction_ = XR_NULL_HANDLE;
+    scanPressed_ = false;
+    reloadPressed_ = false;
     passthroughPressed_ = false;
     displayModePressed_ = false;
     instance_ = XR_NULL_HANDLE;
@@ -201,6 +211,8 @@ void Player::shutdown() {
 void Player::sync(XrTime displayTime) {
     passthroughPressed_ = false;
     displayModePressed_ = false;
+    scanPressed_ = false;
+    reloadPressed_ = false;
     if (!inputActive_ || session_ == XR_NULL_HANDLE) {
         return;
     }
@@ -257,6 +269,8 @@ void Player::sync(XrTime displayTime) {
     };
     passthroughPressed_ = pressed(passthroughAction_, rightHandPath_);
     displayModePressed_ = pressed(displayModeAction_, leftHandPath_);
+    scanPressed_ = pressed(scanAction_, rightHandPath_);
+    reloadPressed_ = pressed(reloadAction_, leftHandPath_);
 
     updateHand(leftAimAction_, leftHandPath_, leftTriggerAction_, leftSpace_, left_);
     updateHand(rightAimAction_, rightHandPath_, rightTriggerAction_, rightSpace_, right_);

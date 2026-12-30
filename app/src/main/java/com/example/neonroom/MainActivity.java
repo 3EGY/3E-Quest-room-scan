@@ -107,8 +107,9 @@ public class MainActivity extends Activity {
         final TextView hint = new TextView(this);
         hint.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
         hint.setTextColor(Color.LTGRAY);
-        hint.setText("A (right): MR / VR. X (left): Wireframe / Solid / Both / Room only (MR).\n"
-                + "Wait for the saved room to load. Log: http://127.0.0.1:8321");
+        hint.setText("A: MR / VR    X: Mesh display    B: Scan Room    Y: Reload Room\n"
+                + "B opens Meta Space Setup. Save the scan and return; the mesh reloads automatically.\n"
+                + "Y reloads if you scanned in Settings or the scan did not refresh. Log: http://127.0.0.1:8321");
 
         logView = new TextView(this);
         logView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);

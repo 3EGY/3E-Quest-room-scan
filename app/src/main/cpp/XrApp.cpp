@@ -83,6 +83,8 @@ bool XrApp::initialize(android_app* app) {
         wantPassthrough_ = false;
     }
 
+    sceneCapture_.initialize(instance_, session_, sceneCaptureExtension_);
+
     // Input is optional: the scene still renders without controllers.
     if (!player_.initialize(instance_, session_, referenceSpace_)) {
         LOGW("Controller input unavailable; continuing without it.");
@@ -97,6 +99,7 @@ void XrApp::shutdown() {
     // Order matters: destroy GL objects while the context is current, then the
     // session objects, then the instance, then the EGL context.
     if (session_ != XR_NULL_HANDLE) {
+        sceneCapture_.shutdown();
         passthrough_.shutdown();
         roomMesh_.shutdown();
         player_.shutdown();
@@ -220,6 +223,7 @@ bool XrApp::createInstance() {
     };
     const OptionalExtension optionalExtensions[] = {
         {XR_FB_PASSTHROUGH_EXTENSION_NAME, &passthroughExtension_},
+        {XR_FB_SCENE_CAPTURE_EXTENSION_NAME, &sceneCaptureExtension_},
         {XR_FB_SPATIAL_ENTITY_EXTENSION_NAME, &spatialEntityExtension_},
         {XR_FB_SPATIAL_ENTITY_QUERY_EXTENSION_NAME, &sceneQueryExtension_},
         {XR_META_SPATIAL_ENTITY_DISCOVERY_EXTENSION_NAME, &sceneDiscoveryExtension_},
@@ -259,6 +263,20 @@ bool XrApp::createInstance() {
     createInfo.enabledExtensionNames = enabledExtensionPointers_.data();
 
     XrResult result = xrCreateInstance(&createInfo, &instance_);
+    if (XR_FAILED(result) && sceneCaptureExtension_) {
+        LOGW("xrCreateInstance with scene capture failed: %d; retry V0.12 extensions", (int)result);
+        sceneCaptureExtension_ = false;
+        instance_ = XR_NULL_HANDLE;
+        enabledExtensionNames_.erase(
+            std::remove(enabledExtensionNames_.begin(), enabledExtensionNames_.end(),
+                        XR_FB_SCENE_CAPTURE_EXTENSION_NAME), enabledExtensionNames_.end());
+        enabledExtensionPointers_.clear();
+        for (const auto& name : enabledExtensionNames_)
+            enabledExtensionPointers_.push_back(name.c_str());
+        createInfo.enabledExtensionCount = static_cast<uint32_t>(enabledExtensionPointers_.size());
+        createInfo.enabledExtensionNames = enabledExtensionPointers_.data();
+        result = xrCreateInstance(&createInfo, &instance_);
+    }
     if (XR_FAILED(result) && passthroughExtension_) {
         // A runtime may advertise an optional feature but reject its use. Retry
         // with precisely the proven scene extensions, without passthrough.
@@ -504,6 +522,20 @@ void XrApp::pollEvents() {
                 LOGI("Reference space change pending (recentring)");
                 break;
 
+            case XR_TYPE_EVENT_DATA_SCENE_CAPTURE_COMPLETE_FB: {
+                const auto& completed = *reinterpret_cast<const XrEventDataSceneCaptureCompleteFB*>(&event);
+                if (sceneCapture_.handleComplete(completed) == SceneCapture::Completion::Success) {
+                    // Defer until the system scan UI returns input focus and
+                    // the updated model has had a short time to settle.
+                    refreshRequested_ = true;
+                    refreshAfter_ = 0;
+                    if (meshDisplayMode_ == MeshDisplayMode::Hidden)
+                        meshDisplayMode_ = MeshDisplayMode::Wireframe;
+                    LOGI("New scene saved; refreshing after return to focused state");
+                }
+                break;
+            }
+
             case XR_TYPE_EVENT_DATA_PASSTHROUGH_STATE_CHANGED_FB: {
                 const auto* changed = reinterpret_cast<const XrEventDataPassthroughStateChangedFB*>(&event);
                 passthrough_.handleStateChange(changed->flags);
@@ -580,11 +612,23 @@ void XrApp::updateSceneMesh(XrTime displayTime) {
         return;
     }
 
-    // Wait for input focus before requesting sensitive scene data.
-    if (sessionState_ == XR_SESSION_STATE_FOCUSED &&
-        roomMesh_.tick(referenceSpace_, displayTime)) {
-        sceneMeshDirty_ = true;
-        LOGI("Room mesh updated: %s", roomMesh_.status());
+    // Do not request room data while the OS capture flow is in progress.
+    if (sessionState_ == XR_SESSION_STATE_FOCUSED && !sceneCapture_.pending()) {
+        if (refreshRequested_) {
+            if (refreshAfter_ == 0) refreshAfter_ = displayTime + 1000000000LL;
+            if (displayTime >= refreshAfter_) {
+                roomMesh_.restart();
+                usingFallback_ = true;
+                sceneMeshDirty_ = true;
+                refreshRequested_ = false;
+                refreshAfter_ = 0;
+            }
+        }
+        if (!refreshRequested_ &&
+            roomMesh_.tick(referenceSpace_, displayTime, &player_.headPose().position)) {
+            sceneMeshDirty_ = true;
+            LOGI("Room mesh updated: %s", roomMesh_.status());
+        }
     }
 
     if (!sceneMeshDirty_) {
@@ -604,6 +648,25 @@ void XrApp::updateSceneMesh(XrTime displayTime) {
         renderer_.uploadMesh(roomMesh_.mesh(), sceneMesh_);
     }
     sceneMeshDirty_ = false;
+}
+
+void XrApp::updateSceneCapture(XrTime displayTime) {
+    if (sessionState_ != XR_SESSION_STATE_FOCUSED || !hasSubmittedFrame_) return;
+    // B deliberately launches the OS scan UI. Y is an explicit recovery and
+    // refresh command if a system scan was performed elsewhere or no event arrived.
+    if (player_.scanPressed()) {
+        // Launch only after xrEndFrame; opening system UI in the middle of a
+        // begun frame could interrupt its eye-image submission.
+        captureLaunchRequested_ = true;
+    } else if (player_.reloadPressed()) {
+        captureLaunchRequested_ = false;
+        sceneCapture_.abandonPending();
+        refreshRequested_ = true;
+        refreshAfter_ = displayTime + 1000000000LL;
+        LOGI("Y pressed: reloading saved room");
+        if (meshDisplayMode_ == MeshDisplayMode::Hidden)
+            meshDisplayMode_ = MeshDisplayMode::Wireframe;
+    }
 }
 
 void XrApp::updateDisplayMode() {
@@ -700,6 +763,7 @@ void XrApp::renderFrame() {
             player_.setHeadPose(views[0].pose);
             player_.sync(frameState.predictedDisplayTime);
             updateDisplayMode();
+            updateSceneCapture(frameState.predictedDisplayTime);
             updateSceneMesh(frameState.predictedDisplayTime);
 
             const float timeSeconds =
@@ -733,7 +797,8 @@ void XrApp::renderFrame() {
                 const Mat4 viewProjection = Mat4Multiply(projection, view);
 
                 // While loading, MR shows only the real room, never a fake grid/cube.
-                const MeshDisplayMode visibleMode = passthrough_.active() && usingFallback_
+                const MeshDisplayMode visibleMode = passthrough_.active() &&
+                    (usingFallback_ || sceneCapture_.pending() || refreshRequested_)
                     ? MeshDisplayMode::Hidden : meshDisplayMode_;
                 renderer_.drawEye(swapchain.textures[imageIndex], swapchain.width,
                                   swapchain.height, sceneMesh_, viewProjection.m, timeSeconds,
@@ -795,6 +860,12 @@ void XrApp::renderFrame() {
     } else if (submitted && !hasSubmittedFrame_) {
         hasSubmittedFrame_ = true;
         LOGI("First stereo frame submitted successfully");
+    }
+
+    if (captureLaunchRequested_ && sessionState_ == XR_SESSION_STATE_FOCUSED &&
+        XR_SUCCEEDED(endResult) && submitted) {
+        captureLaunchRequested_ = false;
+        sceneCapture_.request();
     }
 
     // A single slow frame is normal. A frame that takes seconds means the

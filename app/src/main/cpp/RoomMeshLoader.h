@@ -56,10 +56,14 @@ public:
                     bool discoverySupported);
 
     void shutdown();
+    // Clear old geometry and query the updated system Scene Model. Late results
+    // from earlier generations are drained without becoming the displayed mesh.
+    void restart();
 
     // Call in focused frames. Starts bounded queries, waits for a valid
     // spatial pose, and returns true once real geometry replaces the fallback.
-    bool tick(XrSpace referenceSpace, XrTime displayTime);
+    bool tick(XrSpace referenceSpace, XrTime displayTime,
+              const XrVector3f* headPosition = nullptr);
 
     // Queue async results; never read mesh data inside the event pump.
     void handleEvent(const XrEventDataBuffer& event);
@@ -77,6 +81,8 @@ private:
         XrSpaceComponentTypeFB component;
         bool discovery;
         XrTime deadline;
+        uint64_t generation;
+        bool finished = false;
     };
     struct PendingSpace {
         XrSpace space;
@@ -87,9 +93,10 @@ private:
         bool meshRequested = false;
     };
     void startNextQuery(XrTime now);
-    void queueSpace(XrSpace space, XrSpaceComponentTypeFB component);
+    void queueSpace(XrSpace space, const Query& query);
     void retrieveResults(const Query& query);
-    const Query* findQuery(XrAsyncRequestIdFB id, bool discovery) const;
+    Query* findQuery(XrAsyncRequestIdFB id, bool discovery);
+    bool boundsContainHead(const XrVector3f& head) const;
     // 1 = enabled, 0 = waiting, -1 = unavailable.
     int ensureComponent(XrSpace space, XrSpaceComponentTypeFB component, bool& requested);
     void clearPending();
@@ -118,6 +125,7 @@ private:
     std::vector<PendingSpace> pendingSpaces_;
     std::vector<Query> queries_;
     int activeQuery_ = -1;
+    uint64_t generation_ = 1;
     unsigned nextRoute_ = 0;
     bool ready_ = false;
     bool exhaustedLogged_ = false;

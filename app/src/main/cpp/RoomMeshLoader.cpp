@@ -244,10 +244,27 @@ void RoomMeshLoader::clearPending() {
     pendingSpaces_.clear();
 }
 
+void RoomMeshLoader::restart() {
+    clearPending();
+    activeQuery_ = -1;
+    // Completed requests need no more events. Keep incomplete requests only
+    // long enough to destroy any space handles they may return after refresh.
+    queries_.erase(std::remove_if(queries_.begin(), queries_.end(),
+        [](const Query& q) { return q.finished; }), queries_.end());
+    ++generation_;
+    nextRoute_ = 0;
+    exhaustedLogged_ = false;
+    hasRoomMesh_ = false;
+    mesh_.clear();
+    status_ = ready_ ? "reloading saved room mesh" : "scene extensions unavailable";
+    LOGI("Room refresh started: generation=%llu", (unsigned long long)generation_);
+}
+
 void RoomMeshLoader::shutdown() {
     clearPending();
     queries_.clear();
     activeQuery_ = -1;
+    generation_ = 1;
     nextRoute_ = 0;
     ready_ = false;
     exhaustedLogged_ = false;
@@ -326,7 +343,7 @@ void RoomMeshLoader::startNextQuery(XrTime now) {
             }
             continue;
         }
-        queries_.push_back({id, component, discovery, now + kQueryWatchdog});
+        queries_.push_back({id, component, discovery, now + kQueryWatchdog, generation_});
         activeQuery_ = static_cast<int>(queries_.size()) - 1;
         status_ = "waiting for scene query";
         return;
@@ -334,27 +351,28 @@ void RoomMeshLoader::startNextQuery(XrTime now) {
     if (!exhaustedLogged_) {
         exhaustedLogged_ = true;
         status_ = "no usable saved room mesh";
-        LOGW("No usable saved room mesh. Complete Space Setup, grant Spatial Data, then restart VR.");
+        LOGW("No usable saved room mesh. Press B to scan or Y to reload after Space Setup.");
     }
 }
 
-const RoomMeshLoader::Query* RoomMeshLoader::findQuery(XrAsyncRequestIdFB id, bool discovery) const {
-    for (const auto& query : queries_) {
-        if (query.id == id && query.discovery == discovery) return &query;
+RoomMeshLoader::Query* RoomMeshLoader::findQuery(XrAsyncRequestIdFB id, bool discovery) {
+    // Search newest first in case a runtime reuses a completed request ID.
+    for (auto it = queries_.rbegin(); it != queries_.rend(); ++it) {
+        if (!it->finished && it->id == id && it->discovery == discovery) return &*it;
     }
     return nullptr;
 }
 
-void RoomMeshLoader::queueSpace(XrSpace space, XrSpaceComponentTypeFB component) {
+void RoomMeshLoader::queueSpace(XrSpace space, const Query& query) {
     if (space == XR_NULL_HANDLE) return;
     for (const auto& candidate : pendingSpaces_) {
         if (candidate.space == space) return;
     }
-    if (hasRoomMesh_ || pendingSpaces_.size() >= kMaxPendingSpaces) {
+    if (query.generation != generation_ || hasRoomMesh_ || pendingSpaces_.size() >= kMaxPendingSpaces) {
         xrDestroySpace(space);
         return;
     }
-    pendingSpaces_.push_back({space, component});
+    pendingSpaces_.push_back({space, query.component});
 }
 
 void RoomMeshLoader::retrieveResults(const Query& query) {
@@ -376,7 +394,7 @@ void RoomMeshLoader::retrieveResults(const Query& query) {
             }
             LOGI("Discovery retrieved %u spaces", results.resultCountOutput);
             for (uint32_t i = 0; i < results.resultCountOutput && i < list.size(); ++i)
-                queueSpace(list[i].space, query.component);
+                queueSpace(list[i].space, query);
             return;
         }
         LOGW("Discovery result size changed repeatedly");
@@ -394,7 +412,7 @@ void RoomMeshLoader::retrieveResults(const Query& query) {
             return;
         }
         for (uint32_t i = 0; i < results.resultCountOutput && i < list.size(); ++i)
-            queueSpace(list[i].space, query.component);
+            queueSpace(list[i].space, query);
     }
 }
 
@@ -431,13 +449,14 @@ void RoomMeshLoader::handleEvent(const XrEventDataBuffer& event) {
         }
         default: return;
     }
-    const Query* query = findQuery(id, discovery);
+    Query* query = findQuery(id, discovery);
     if (!query) return;
     if (complete) {
         LOGI("Room query complete: %s request=%llu result=%d",
              discovery ? "discovery" : "legacy", (unsigned long long)id, (int)result);
         if (discovery && XR_SUCCEEDED(result)) retrieveResults(*query);
         if (activeQuery_ >= 0 && &queries_[activeQuery_] == query) activeQuery_ = -1;
+        query->finished = true;
     } else {
         retrieveResults(*query);
     }
@@ -468,7 +487,30 @@ int RoomMeshLoader::ensureComponent(XrSpace space, XrSpaceComponentTypeFB compon
     return 0;
 }
 
-bool RoomMeshLoader::tick(XrSpace referenceSpace, XrTime now) {
+bool RoomMeshLoader::boundsContainHead(const XrVector3f& head) const {
+    // Coarse current-room check on refresh: do not use a located mesh from a
+    // different saved room. AABB containment is a heuristic, not a room ID.
+    if (mesh_.vertices.size() < 18) return false;
+    float low[3] = {mesh_.vertices[0], mesh_.vertices[1], mesh_.vertices[2]};
+    float high[3] = {low[0], low[1], low[2]};
+    for (size_t i = 0; i + 5 < mesh_.vertices.size(); i += 6) {
+        for (int axis = 0; axis < 3; ++axis) {
+            const float v = mesh_.vertices[i + axis];
+            if (!std::isfinite(v)) return false;
+            low[axis] = std::min(low[axis], v);
+            high[axis] = std::max(high[axis], v);
+        }
+    }
+    const float h[3] = {head.x, head.y, head.z};
+    const float margin[3] = {0.5f, 0.75f, 0.5f};
+    for (int axis = 0; axis < 3; ++axis) {
+        if (!std::isfinite(h[axis]) || h[axis] < low[axis] - margin[axis] ||
+            h[axis] > high[axis] + margin[axis]) return false;
+    }
+    return true;
+}
+
+bool RoomMeshLoader::tick(XrSpace referenceSpace, XrTime now, const XrVector3f* headPosition) {
     if (!ready_ || hasRoomMesh_) return false;
     if (!pendingSpaces_.empty()) {
         auto& candidate = pendingSpaces_.front();
@@ -491,13 +533,17 @@ bool RoomMeshLoader::tick(XrSpace referenceSpace, XrTime now) {
                 const bool loaded = candidate.component == XR_SPACE_COMPONENT_TYPE_ROOM_MESH_META
                     ? readRoomMesh(candidate.space, referenceSpace, now)
                     : readTriangleMesh(candidate.space, referenceSpace, now);
-                if (loaded) {
+                if (loaded && generation_ > 1 && headPosition && !boundsContainHead(*headPosition)) {
+                    LOGW("Skipping mesh outside current headset bounds (possibly another saved room)");
+                    mesh_.clear();
+                } else if (loaded) {
                     hasRoomMesh_ = true;
                     status_ = "room mesh loaded";
                     clearPending();
                     return true;
+                } else {
+                    LOGW("Room space had no usable mesh data");
                 }
-                LOGW("Room space had no usable mesh data");
             }
             discard = true;
         }

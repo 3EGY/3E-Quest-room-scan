@@ -20,6 +20,7 @@
 
 #include "Player.h"
 #include "Passthrough.h"
+#include "SceneCapture.h"
 #include "Renderer.h"
 #include "RoomMeshLoader.h"
 
@@ -70,6 +71,7 @@ private:
     void handleSessionStateChanged(const XrEventDataSessionStateChanged& stateChanged);
     void updateSceneMesh(XrTime displayTime);
     void updateDisplayMode();
+    void updateSceneCapture(XrTime displayTime);
 
     android_app* app_ = nullptr;
 
@@ -98,6 +100,10 @@ private:
     bool triangleMeshExtension_ = false;
     bool roomMeshExtension_ = false;
     bool passthroughExtension_ = false;
+    bool sceneCaptureExtension_ = false;
+    bool captureLaunchRequested_ = false;
+    bool refreshRequested_ = false;
+    XrTime refreshAfter_ = 0;
     bool wantPassthrough_ = true;
     MeshDisplayMode meshDisplayMode_ = MeshDisplayMode::Wireframe;
 
@@ -109,6 +115,7 @@ private:
 
     Renderer renderer_;
     Passthrough passthrough_;
+    SceneCapture sceneCapture_;
     RoomMeshLoader roomMesh_;
     Player player_;
     GpuMesh sceneMesh_;

@@ -39,6 +39,8 @@ public:
     bool inputActive() const { return inputActive_; }
     bool passthroughPressed() const { return passthroughPressed_; }
     bool displayModePressed() const { return displayModePressed_; }
+    bool scanPressed() const { return scanPressed_; }
+    bool reloadPressed() const { return reloadPressed_; }
 
 private:
     bool createActions();
@@ -56,6 +58,8 @@ private:
     XrAction rightTriggerAction_ = XR_NULL_HANDLE;
     XrAction passthroughAction_ = XR_NULL_HANDLE;
     XrAction displayModeAction_ = XR_NULL_HANDLE;
+    XrAction scanAction_ = XR_NULL_HANDLE;
+    XrAction reloadAction_ = XR_NULL_HANDLE;
 
     XrPath leftHandPath_ = XR_NULL_PATH;
     XrPath rightHandPath_ = XR_NULL_PATH;
@@ -69,4 +73,6 @@ private:
     bool inputActive_ = false;
     bool passthroughPressed_ = false;
     bool displayModePressed_ = false;
+    bool scanPressed_ = false;
+    bool reloadPressed_ = false;
 };
