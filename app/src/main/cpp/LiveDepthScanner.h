@@ -27,7 +27,7 @@ public:
     void rebase(const XrPosef& pose) { cloud_.rebase(pose); }
 
     // Only call within xrBeginFrame / xrEndFrame. Captures at a modest rate.
-    bool sample(XrSpace space, XrTime displayTime);
+    bool sample(XrSpace space, XrTime displayTime, const Mat4* cloudFromReference = nullptr);
 
 private:
     bool prepareGpu();

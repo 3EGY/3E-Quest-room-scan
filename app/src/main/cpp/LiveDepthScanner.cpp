@@ -274,7 +274,7 @@ bool LiveDepthScanner::readTexture(GLuint texture, int eye) {
     return true;
 }
 
-bool LiveDepthScanner::sample(XrSpace space, XrTime displayTime) {
+bool LiveDepthScanner::sample(XrSpace space, XrTime displayTime, const Mat4* cloudFromReference) {
     if (!running_ || full() || displayTime < nextSample_) return false;
     nextSample_ = displayTime + kSampleInterval;
     XrEnvironmentDepthImageAcquireInfoMETA info{XR_TYPE_ENVIRONMENT_DEPTH_IMAGE_ACQUIRE_INFO_META};
@@ -316,7 +316,15 @@ bool LiveDepthScanner::sample(XrSpace space, XrTime displayTime) {
             XrVector3f p{};
             if (DecodeDepthPoint(static_cast<float>(n) / kDepthPackingMax,
                     (x + 0.5f) / kReadSize, (y + 0.5f) / kReadSize,
-                    image.nearZ, image.farZ, view.fov, view.pose, p)) cloud_.add(p);
+                    image.nearZ, image.farZ, view.fov, view.pose, p)) {
+                if (cloudFromReference) {
+                    const float* m = cloudFromReference->m;
+                    p = {m[0]*p.x + m[4]*p.y + m[8]*p.z + m[12],
+                         m[1]*p.x + m[5]*p.y + m[9]*p.z + m[13],
+                         m[2]*p.x + m[6]*p.y + m[10]*p.z + m[14]};
+                }
+                cloud_.add(p);
+            }
         }
     }
     if (++sampleCount_ == 1 || sampleCount_ % 8 == 0 || full())

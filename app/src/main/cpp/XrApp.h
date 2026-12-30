@@ -22,6 +22,8 @@
 #include "Passthrough.h"
 #include "SceneCapture.h"
 #include "LiveDepthScanner.h"
+#include "ScanWorldLock.h"
+#include "ScanBoundary.h"
 #include "Renderer.h"
 #include "RoomMeshLoader.h"
 
@@ -106,6 +108,8 @@ private:
     bool passthroughExtension_ = false;
     bool sceneCaptureExtension_ = false;
     bool depthExtension_ = false;
+    bool boundaryVisibilityExtension_ = false;
+    bool localFloorExtension_ = false;
     bool showLiveScan_ = false;
     bool rightTriggerLatched_ = false;
     bool leftClearLatched_ = false;
@@ -128,6 +132,8 @@ private:
     Passthrough passthrough_;
     SceneCapture sceneCapture_;
     LiveDepthScanner liveScanner_;
+    ScanWorldLock scanWorldLock_;
+    ScanBoundary scanBoundary_;
     RoomMeshLoader roomMesh_;
     Player player_;
     GpuMesh sceneMesh_;

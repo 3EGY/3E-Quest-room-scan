@@ -85,6 +85,8 @@ bool XrApp::initialize(android_app* app) {
 
     sceneCapture_.initialize(instance_, session_, sceneCaptureExtension_);
     liveScanner_.initialize(instance_, systemId_, session_, depthExtension_);
+    scanWorldLock_.initialize(instance_, systemId_, session_, spatialEntityExtension_);
+    scanBoundary_.initialize(instance_, systemId_, session_, boundaryVisibilityExtension_);
 
     // Input is optional: the scene still renders without controllers.
     if (!player_.initialize(instance_, session_, referenceSpace_)) {
@@ -100,6 +102,8 @@ void XrApp::shutdown() {
     // Order matters: destroy GL objects while the context is current, then the
     // session objects, then the instance, then the EGL context.
     if (session_ != XR_NULL_HANDLE) {
+        scanBoundary_.restore();
+        scanWorldLock_.reset();
         liveScanner_.shutdown();
         sceneCapture_.shutdown();
         passthrough_.shutdown();
@@ -228,6 +232,8 @@ bool XrApp::createInstance() {
         {XR_FB_PASSTHROUGH_EXTENSION_NAME, &passthroughExtension_},
         {XR_FB_SCENE_CAPTURE_EXTENSION_NAME, &sceneCaptureExtension_},
         {XR_META_ENVIRONMENT_DEPTH_EXTENSION_NAME, &depthExtension_},
+        {XR_META_BOUNDARY_VISIBILITY_EXTENSION_NAME, &boundaryVisibilityExtension_},
+        {XR_EXT_LOCAL_FLOOR_EXTENSION_NAME, &localFloorExtension_},
         {XR_FB_SPATIAL_ENTITY_EXTENSION_NAME, &spatialEntityExtension_},
         {XR_FB_SPATIAL_ENTITY_QUERY_EXTENSION_NAME, &sceneQueryExtension_},
         {XR_META_SPATIAL_ENTITY_DISCOVERY_EXTENSION_NAME, &sceneDiscoveryExtension_},
@@ -267,6 +273,24 @@ bool XrApp::createInstance() {
     createInfo.enabledExtensionNames = enabledExtensionPointers_.data();
 
     XrResult result = xrCreateInstance(&createInfo, &instance_);
+    if (XR_FAILED(result) && (boundaryVisibilityExtension_ || localFloorExtension_)) {
+        LOGW("xrCreateInstance with wide-area extensions failed: %d; retry without them", (int)result);
+        boundaryVisibilityExtension_ = false;
+        localFloorExtension_ = false;
+        instance_ = XR_NULL_HANDLE;
+        enabledExtensionNames_.erase(
+            std::remove(enabledExtensionNames_.begin(), enabledExtensionNames_.end(),
+                        XR_META_BOUNDARY_VISIBILITY_EXTENSION_NAME), enabledExtensionNames_.end());
+        enabledExtensionNames_.erase(
+            std::remove(enabledExtensionNames_.begin(), enabledExtensionNames_.end(),
+                        XR_EXT_LOCAL_FLOOR_EXTENSION_NAME), enabledExtensionNames_.end());
+        enabledExtensionPointers_.clear();
+        for (const auto& name : enabledExtensionNames_)
+            enabledExtensionPointers_.push_back(name.c_str());
+        createInfo.enabledExtensionCount = static_cast<uint32_t>(enabledExtensionPointers_.size());
+        createInfo.enabledExtensionNames = enabledExtensionPointers_.data();
+        result = xrCreateInstance(&createInfo, &instance_);
+    }
     if (XR_FAILED(result) && depthExtension_) {
         LOGW("xrCreateInstance with live depth failed: %d; retry V0.13 extensions", (int)result);
         depthExtension_ = false;
@@ -377,28 +401,35 @@ bool XrApp::createSession() {
 }
 
 bool XrApp::createReferenceSpace() {
-    XrReferenceSpaceCreateInfo createInfo{XR_TYPE_REFERENCE_SPACE_CREATE_INFO};
-    createInfo.poseInReferenceSpace = XrPoseIdentity();
-
-    // STAGE puts the origin on the floor; fall back to LOCAL if the headset has
-    // no room scale boundary set up yet.
-    createInfo.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_STAGE;
-    XrResult result = xrCreateReferenceSpace(session_, &createInfo, &referenceSpace_);
-    if (XR_FAILED(result)) {
-        LOGW("STAGE reference space failed (%d); trying LOCAL", static_cast<int>(result));
-        createInfo.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_LOCAL;
-        result = xrCreateReferenceSpace(session_, &createInfo, &referenceSpace_);
-        if (XR_FAILED(result)) {
-            LOGE("xrCreateReferenceSpace failed: %d", static_cast<int>(result));
+    // STAGE may become undefined when an MR user leaves the guardian. Prefer
+    // LOCAL_FLOOR (when enabled) or LOCAL as the transient tracking base for
+    // contextual boundary mode; the scan anchor provides durable world lock.
+    auto trySpace = [&](XrReferenceSpaceType type, const char* name) {
+        XrReferenceSpaceCreateInfo info{XR_TYPE_REFERENCE_SPACE_CREATE_INFO};
+        info.poseInReferenceSpace = XrPoseIdentity();
+        info.referenceSpaceType = type;
+        XrSpace space = XR_NULL_HANDLE;
+        const XrResult r = xrCreateReferenceSpace(session_, &info, &space);
+        if (XR_FAILED(r)) {
+            LOGW("Create %s reference space failed: %d", name, (int)r);
             return false;
         }
-        referenceSpaceType_ = XR_REFERENCE_SPACE_TYPE_LOCAL;
-        LOGI("Using LOCAL reference space");
+        referenceSpace_ = space;
+        referenceSpaceType_ = type;
+        LOGI("Using %s reference space", name);
         return true;
+    };
+
+    if (boundaryVisibilityExtension_) {
+        if (localFloorExtension_ && trySpace(XR_REFERENCE_SPACE_TYPE_LOCAL_FLOOR_EXT, "LOCAL_FLOOR"))
+            return true;
+        if (trySpace(XR_REFERENCE_SPACE_TYPE_LOCAL, "LOCAL")) return true;
+        // If only STAGE is usable, preserve the old viewer and do not request
+        // boundary suppression with a potentially undefined tracking base.
+        boundaryVisibilityExtension_ = false;
     }
-    referenceSpaceType_ = XR_REFERENCE_SPACE_TYPE_STAGE;
-    LOGI("Using STAGE reference space");
-    return true;
+    return trySpace(XR_REFERENCE_SPACE_TYPE_STAGE, "STAGE") ||
+           trySpace(XR_REFERENCE_SPACE_TYPE_LOCAL, "LOCAL");
 }
 
 bool XrApp::createSwapchains() {
@@ -539,12 +570,20 @@ void XrApp::pollEvents() {
                 break;
 
             case XR_TYPE_EVENT_DATA_REFERENCE_SPACE_CHANGE_PENDING: {
-                LOGI("Reference space change pending (recentring)");
                 const auto& change = *reinterpret_cast<const XrEventDataReferenceSpaceChangePending*>(&event);
+                LOGI("Reference space change pending: type=%d poseValid=%d", (int)change.referenceSpaceType, (int)change.poseValid);
                 if (change.session == session_ && change.referenceSpaceType == referenceSpaceType_)
                     scanSpaceChanges_.push_back(change);
                 break;
             }
+
+            case XR_TYPE_EVENT_DATA_SPATIAL_ANCHOR_CREATE_COMPLETE_FB:
+                scanWorldLock_.handle(*reinterpret_cast<const XrEventDataSpatialAnchorCreateCompleteFB*>(&event));
+                break;
+
+            case XR_TYPE_EVENT_DATA_BOUNDARY_VISIBILITY_CHANGED_META:
+                scanBoundary_.handle(*reinterpret_cast<const XrEventDataBoundaryVisibilityChangedMETA*>(&event));
+                break;
 
             case XR_TYPE_EVENT_DATA_SCENE_CAPTURE_COMPLETE_FB: {
                 const auto& completed = *reinterpret_cast<const XrEventDataSceneCaptureCompleteFB*>(&event);
@@ -563,6 +602,7 @@ void XrApp::pollEvents() {
             case XR_TYPE_EVENT_DATA_PASSTHROUGH_STATE_CHANGED_FB: {
                 const auto* changed = reinterpret_cast<const XrEventDataPassthroughStateChangedFB*>(&event);
                 passthrough_.handleStateChange(changed->flags);
+                if (!passthrough_.active()) scanBoundary_.restore();
                 if (!passthrough_.active() &&
                     (changed->flags & (XR_PASSTHROUGH_STATE_CHANGED_REINIT_REQUIRED_BIT_FB |
                                        XR_PASSTHROUGH_STATE_CHANGED_NON_RECOVERABLE_ERROR_BIT_FB |
@@ -592,6 +632,7 @@ void XrApp::pollEvents() {
 void XrApp::handleSessionStateChanged(const XrEventDataSessionStateChanged& stateChanged) {
     sessionState_ = stateChanged.state;
     if (sessionState_ != XR_SESSION_STATE_FOCUSED) {
+        scanBoundary_.restore();
         liveScanner_.stop();
         // Require release before accepting a new trigger after regaining focus.
         rightTriggerLatched_ = true;
@@ -708,7 +749,11 @@ void XrApp::applyScanSpaceChanges(XrTime displayTime) {
     // Process only after the reference-space change actually takes effect.
     for (auto it = scanSpaceChanges_.begin(); it != scanSpaceChanges_.end();) {
         if (displayTime < it->changeTime) { ++it; continue; }
-        if (liveScanner_.cloud().size() > 0 && liveTrackingValid_) {
+        if (scanWorldLock_.anchored()) {
+            // The anchor pose is located every frame. Do not also transform
+            // anchor-local vertices, regardless of the reference-space event.
+            LOGI("LIVE SCAN reference changed; anchor-local points retained");
+        } else if (scanWorldLock_.referenceFallback() && liveScanner_.cloud().size() > 0 && liveTrackingValid_) {
             if (it->poseValid) {
                 liveScanner_.rebase(it->poseInPreviousSpace);
                 renderer_.uploadPointCloud(liveScanner_.cloud().vertices(), livePoints_);
@@ -724,7 +769,6 @@ void XrApp::applyScanSpaceChanges(XrTime displayTime) {
 }
 
 void XrApp::updateLiveScan(XrTime displayTime) {
-    applyScanSpaceChanges(displayTime);
     if (sessionState_ != XR_SESSION_STATE_FOCUSED || !hasSubmittedFrame_) return;
 
     // The right index trigger starts/pauses/resumes the independent recording.
@@ -768,6 +812,8 @@ void XrApp::updateLiveScan(XrTime displayTime) {
             if (displayTime - leftTriggerSince_ >= 2000000000LL) {
                 leftClearLatched_ = true;
                 liveScanner_.clear();
+                scanBoundary_.restore();
+                scanWorldLock_.reset();
                 liveTrackingValid_ = true;
                 renderer_.uploadPointCloud(liveScanner_.cloud().vertices(), livePoints_);
                 LOGI("LIVE SCAN cleared by user");
@@ -779,9 +825,14 @@ void XrApp::updateLiveScan(XrTime displayTime) {
     if ((!passthrough_.active() || liveScanner_.full()) && liveScanner_.active())
         liveScanner_.stop();
 
-    if (showLiveScan_ && liveTrackingValid_ && liveScanner_.active() &&
-        liveScanner_.sample(referenceSpace_, displayTime)) {
-        renderer_.uploadPointCloud(liveScanner_.cloud().vertices(), livePoints_);
+    if (showLiveScan_ && liveTrackingValid_ && liveScanner_.active()) {
+        scanWorldLock_.begin(referenceSpace_, displayTime, player_.headPose().position);
+        // Don't capture until the selected anchor is locatable. The fallback
+        // is chosen only before capture starts and never mixed with anchor data.
+        if (scanWorldLock_.usable() &&
+            liveScanner_.sample(referenceSpace_, displayTime,
+                scanWorldLock_.anchored() ? &scanWorldLock_.anchorFromReference() : nullptr))
+            renderer_.uploadPointCloud(liveScanner_.cloud().vertices(), livePoints_);
     }
 }
 
@@ -797,6 +848,7 @@ void XrApp::updateDisplayMode() {
     }
     // Start only after a stereo frame has already proven the ordinary VR path.
     if (hasSubmittedFrame_ && wantPassthrough_ != passthrough_.active()) {
+        if (!wantPassthrough_) scanBoundary_.restore();
         if (!passthrough_.setEnabled(wantPassthrough_)) {
             LOGW("Passthrough start failed; keeping VR. Press A to retry.");
             wantPassthrough_ = false;
@@ -876,6 +928,8 @@ void XrApp::renderFrame() {
             (viewState.viewStateFlags & XR_VIEW_STATE_ORIENTATION_VALID_BIT) != 0;
 
         if (posesValid) {
+            applyScanSpaceChanges(frameState.predictedDisplayTime);
+            scanWorldLock_.locate(referenceSpace_, frameState.predictedDisplayTime);
             player_.setHeadPose(views[0].pose);
             player_.sync(frameState.predictedDisplayTime);
             updateDisplayMode();
@@ -913,11 +967,13 @@ void XrApp::renderFrame() {
 
                 const Mat4 view = Mat4ViewFromPose(views[eye].pose);
                 const Mat4 projection = Mat4Perspective(views[eye].fov, 0.05f, 100.0f);
-                const Mat4 viewProjection = Mat4Multiply(projection, view);
+                Mat4 viewProjection = Mat4Multiply(projection, view);
+                if (showLiveScan_ && scanWorldLock_.located())
+                    viewProjection = Mat4Multiply(viewProjection, scanWorldLock_.referenceFromAnchor());
 
                 // While loading, MR shows only the real room, never a fake grid/cube.
                 const MeshDisplayMode visibleMode = showLiveScan_
-                    ? (liveTrackingValid_ ? MeshDisplayMode::Wireframe : MeshDisplayMode::Hidden)
+                    ? (liveTrackingValid_ && scanWorldLock_.usable() ? MeshDisplayMode::Wireframe : MeshDisplayMode::Hidden)
                     : (passthrough_.active() && (usingFallback_ || sceneCapture_.pending() || refreshRequested_)
                         ? MeshDisplayMode::Hidden : meshDisplayMode_);
                 const GpuMesh& visibleMesh = showLiveScan_ ? livePoints_ : sceneMesh_;
@@ -972,6 +1028,7 @@ void XrApp::renderFrame() {
     if (XR_FAILED(endResult)) {
         LOGE("xrEndFrame failed: %d", static_cast<int>(endResult));
         if (passthrough_.active()) {
+            scanBoundary_.restore();
             liveScanner_.stop();
             LOGW("Compositing with passthrough failed; reverting to VR");
             passthrough_.setEnabled(false);
@@ -983,6 +1040,14 @@ void XrApp::renderFrame() {
         hasSubmittedFrame_ = true;
         LOGI("First stereo frame submitted successfully");
     }
+
+    // Contextual boundary request only after successfully submitting a real
+    // passthrough scan frame; never when fully immersive or tracking is invalid.
+    const bool boundaryEligible = endResult == XR_SUCCESS && submitted &&
+        sessionState_ == XR_SESSION_STATE_FOCUSED && passthrough_.active() &&
+        showLiveScan_ && liveTrackingValid_ && scanWorldLock_.located() &&
+        !captureLaunchRequested_ && !sceneCapture_.pending();
+    scanBoundary_.update(boundaryEligible, frameState.predictedDisplayTime);
 
     if (captureLaunchRequested_ && sessionState_ == XR_SESSION_STATE_FOCUSED &&
         XR_SUCCEEDED(endResult) && submitted) {

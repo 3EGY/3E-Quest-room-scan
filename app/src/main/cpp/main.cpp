@@ -113,7 +113,7 @@ void android_main(android_app* app) {
         DebugLogSetFilePath(logPath.c_str());
     }
 
-    LOGI("Neon Room 0.14.1: android_main entered; waiting for Android lifecycle");
+    LOGI("Neon Room 0.15: android_main entered; waiting for Android lifecycle");
     const auto launchTime = Clock::now();
     auto xrStartTime = launchTime;
     auto lastHeartbeat = launchTime;
