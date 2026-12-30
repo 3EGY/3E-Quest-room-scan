@@ -7,6 +7,7 @@
 #include <openxr/openxr_platform.h>
 #include <vector>
 #include "ScanPointCloud.h"
+#include "SurfaceWorker.h"
 
 // Independent LIVE point cloud; no Scene Capture or saved Meta room dependency.
 class LiveDepthScanner {
@@ -23,16 +24,15 @@ public:
     bool active() const { return running_; }
     bool full() const { return cloud_.full(); }
     const ScanPointCloud& cloud() const { return cloud_; }
-    void clear() { cloud_.clear(); }
-    void rebase(const XrPosef& pose) { cloud_.rebase(pose); }
+    std::shared_ptr<const LiveSurfaceSnapshot> surfaceSnapshot() const { return surfaceWorker_.snapshot(); }
+    void clear() { cloud_.clear(); surfaceWorker_.clear(); }
+    void rebase(const XrPosef& pose) {
+        cloud_.rebase(pose);
+        surfaceWorker_.rebase(pose);
+    }
 
     // Only call within xrBeginFrame / xrEndFrame. Captures at a modest rate.
     bool sample(XrSpace space, XrTime displayTime, const Mat4* cloudFromReference = nullptr);
-    // One shared depth provider, independent target submaps. Limit points added
-    // per sample to the caller's remaining total/chunk budget.
-    bool sampleInto(XrSpace space, XrTime displayTime, ScanPointCloud& target,
-                    const Mat4* cloudFromReference, size_t maxNewPoints,
-                    float maxAnchorRadius);
 
 private:
     bool prepareGpu();
@@ -56,6 +56,8 @@ private:
     GLint depthLocation_ = -1;
     std::vector<uint8_t> packed_;
     ScanPointCloud cloud_;
+    SurfaceWorker surfaceWorker_;
+    std::vector<DepthGridSample> depthGrid_;
 
     PFN_xrCreateEnvironmentDepthProviderMETA createProvider_ = nullptr;
     PFN_xrDestroyEnvironmentDepthProviderMETA destroyProvider_ = nullptr;

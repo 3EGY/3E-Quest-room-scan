@@ -318,6 +318,46 @@ void Renderer::uploadMesh(const RoomMeshData& mesh, GpuMesh& target) {
          target.triangleIndexCount / 3, target.lineIndexCount / 2);
 }
 
+// Reuse GLES objects for the changing live surface. The immutable saved
+// room renderer stays exactly as in V0.15; dynamic uploads are throttled by XrApp.
+void Renderer::uploadLiveMesh(const RoomMeshData& mesh, GpuMesh& target) {
+    if (mesh.triangleIndices.empty()) {
+        target.triangleIndexCount=target.lineIndexCount=0;
+        return;
+    }
+    if (!target.vao) {
+        glGenVertexArrays(1,&target.vao);
+        glGenBuffers(1,&target.vertexBuffer);
+        glGenBuffers(1,&target.triangleIndexBuffer);
+        glGenBuffers(1,&target.lineIndexBuffer);
+        glBindVertexArray(target.vao);
+        glBindBuffer(GL_ARRAY_BUFFER,target.vertexBuffer);
+        const GLsizei stride=6*sizeof(float);
+        glEnableVertexAttribArray(0);
+        glVertexAttribPointer(0,3,GL_FLOAT,GL_FALSE,stride,nullptr);
+        glEnableVertexAttribArray(1);
+        glVertexAttribPointer(1,3,GL_FLOAT,GL_FALSE,stride,
+                              reinterpret_cast<const void*>(3*sizeof(float)));
+    } else {
+        glBindVertexArray(target.vao);
+    }
+    glBindBuffer(GL_ARRAY_BUFFER,target.vertexBuffer);
+    glBufferData(GL_ARRAY_BUFFER,static_cast<GLsizeiptr>(mesh.vertices.size()*sizeof(float)),
+                 mesh.vertices.data(),GL_DYNAMIC_DRAW);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER,target.triangleIndexBuffer);
+    glBufferData(GL_ELEMENT_ARRAY_BUFFER,static_cast<GLsizeiptr>(mesh.triangleIndices.size()*sizeof(uint32_t)),
+                 mesh.triangleIndices.data(),GL_DYNAMIC_DRAW);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER,target.lineIndexBuffer);
+    glBufferData(GL_ELEMENT_ARRAY_BUFFER,static_cast<GLsizeiptr>(mesh.lineIndices.size()*sizeof(uint32_t)),
+                 mesh.lineIndices.data(),GL_DYNAMIC_DRAW);
+    target.triangleIndexCount=static_cast<GLsizei>(mesh.triangleIndices.size());
+    target.lineIndexCount=static_cast<GLsizei>(mesh.lineIndices.size());
+    target.pointCount=0;
+    glBindVertexArray(0);
+    glBindBuffer(GL_ARRAY_BUFFER,0);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER,0);
+}
+
 void Renderer::uploadPointCloud(const std::vector<float>& vertices, GpuMesh& target) {
     if (vertices.empty()) {
         target.pointCount = 0;
@@ -359,14 +399,16 @@ void Renderer::destroyMesh(GpuMesh& target) {
     target = GpuMesh{};
 }
 
-bool Renderer::beginEye(GLuint colorTexture, int32_t width, int32_t height, bool passthrough) {
+void Renderer::drawEye(GLuint colorTexture, int32_t width, int32_t height, const GpuMesh& mesh,
+                       const float* viewProjection, float timeSeconds,
+                       MeshDisplayMode mode, bool passthrough) {
     if (display_ == EGL_NO_DISPLAY || context_ == EGL_NO_CONTEXT) {
-        return false;
+        return;
     }
     if (eglGetCurrentContext() != context_ &&
         eglMakeCurrent(display_, surface_, surface_, context_) != EGL_TRUE) {
         LOGE("eglMakeCurrent failed in drawEye");
-        return false;
+        return;
     }
 
     setEyeSize(width, height);
@@ -380,41 +422,6 @@ bool Renderer::beginEye(GLuint colorTexture, int32_t width, int32_t height, bool
     if (passthrough) glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
     else glClearColor(0.01f, 0.01f, 0.03f, 1.0f);
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
-
-    return true;
-}
-
-void Renderer::drawPointClouds(GLuint colorTexture, int32_t width, int32_t height,
-                               const std::vector<PointCloudDraw>& clouds,
-                               const Mat4& viewProjection, bool passthrough) {
-    if (!beginEye(colorTexture, width, height, passthrough)) return;
-    if (program_ != 0) {
-        glUseProgram(program_);
-        glEnable(GL_DEPTH_TEST);
-        glDepthMask(GL_TRUE);
-        glEnable(GL_BLEND);
-        glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
-        glUniform1f(shadeLocation_, 0.0f);
-        glUniform1f(pulseLocation_, 1.0f);
-        glUniform1f(alphaLocation_, 0.95f);
-        for (const auto& draw : clouds) {
-            if (!draw.mesh || !draw.mesh->valid() || draw.mesh->pointCount <= 0) continue;
-            const Mat4 transform = Mat4Multiply(viewProjection, draw.referenceFromCloud);
-            glUniformMatrix4fv(viewProjectionLocation_, 1, GL_FALSE, transform.m);
-            glBindVertexArray(draw.mesh->vao);
-            glDrawArrays(GL_POINTS, 0, draw.mesh->pointCount);
-        }
-        glDisable(GL_BLEND);
-        glBindVertexArray(0);
-        glUseProgram(0);
-    }
-    glBindFramebuffer(GL_FRAMEBUFFER, 0);
-}
-
-void Renderer::drawEye(GLuint colorTexture, int32_t width, int32_t height, const GpuMesh& mesh,
-                       const float* viewProjection, float timeSeconds,
-                       MeshDisplayMode mode, bool passthrough) {
-    if (!beginEye(colorTexture, width, height, passthrough)) return;
 
     if (mode == MeshDisplayMode::Hidden || !mesh.valid() || program_ == 0) {
         glBindFramebuffer(GL_FRAMEBUFFER, 0);

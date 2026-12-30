@@ -14,7 +14,6 @@
 #include <GLES3/gl3.h>
 
 #include "RoomMeshLoader.h"
-#include "Math3D.h"
 
 enum class MeshDisplayMode { Wireframe, Solid, Both, Hidden };
 
@@ -28,13 +27,6 @@ struct GpuMesh {
     GLsizei pointCount = 0;
 
     bool valid() const { return vao != 0; }
-};
-
-// Geometry stays in each anchor's local coordinates. One clear and one depth
-// buffer per eye; all currently locatable submaps share that target.
-struct PointCloudDraw {
-    const GpuMesh* mesh;
-    Mat4 referenceFromCloud;
 };
 
 class Renderer {
@@ -60,10 +52,7 @@ public:
     void uploadMesh(const RoomMeshData& mesh, GpuMesh& target);
     void destroyMesh(GpuMesh& target);
     void uploadPointCloud(const std::vector<float>& vertices, GpuMesh& target);
-
-    void drawPointClouds(GLuint colorTexture, int32_t width, int32_t height,
-                         const std::vector<PointCloudDraw>& clouds,
-                         const Mat4& viewProjection, bool passthrough);
+    void uploadLiveMesh(const RoomMeshData& mesh, GpuMesh& target);
 
     // Draws the scene into one swapchain image (colour texture).
     void drawEye(GLuint colorTexture, int32_t width, int32_t height, const GpuMesh& mesh,
@@ -71,7 +60,6 @@ public:
                  MeshDisplayMode mode, bool passthrough);
 
 private:
-    bool beginEye(GLuint colorTexture, int32_t width, int32_t height, bool passthrough);
     bool compileProgram();
     GLuint framebufferFor(GLuint colorTexture);
     static GLuint compileShader(GLenum type, const char* source);

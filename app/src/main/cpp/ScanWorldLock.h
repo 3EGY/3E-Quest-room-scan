@@ -28,7 +28,6 @@ public:
     // True when the current cloud can safely use the original reference space
     // (the fallback when anchors initially fail or are unsupported).
     bool referenceFallback() const { return fallback_; }
-    bool pending() const { return pending_; }
     bool anchored() const { return anchor_ != XR_NULL_HANDLE; }
     bool located() const { return anchored() && located_; }
     bool usable() const { return fallback_ || located(); }

@@ -2,14 +2,16 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
-#include <unordered_set>
+#include <unordered_map>
+#include <limits>
 #include <vector>
 #include "Math3D.h"
 
 // OpenGL window depth (not a linear distance) -> axial meters. Reject invalid
 // and unreliable close / distant samples. Infinite far projection supported.
 inline bool DecodeDepthPoint(float depth, float u, float v, float nearZ, float farZ,
-                             const XrFovf& fov, const XrPosef& pose, XrVector3f& out) {
+                             const XrFovf& fov, const XrPosef& pose, XrVector3f& out,
+                             float* axialOut = nullptr) {
     if (!std::isfinite(depth) || depth < 0.0f || depth >= 1.0f ||
         !std::isfinite(nearZ) || nearZ <= 0.0f) return false;
     const bool infinite = !std::isfinite(farZ) || farZ <= nearZ;
@@ -26,6 +28,7 @@ inline bool DecodeDepthPoint(float depth, float u, float v, float nearZ, float f
     if (!std::isfinite(world[0]) || !std::isfinite(world[1]) || !std::isfinite(world[2]))
         return false;
     out = {world[0], world[1], world[2]};
+    if (axialOut) *axialOut = axial;
     return true;
 }
 
@@ -34,17 +37,30 @@ public:
     static constexpr size_t kMaxPoints = 300000;
     static constexpr float kVoxelSize = 0.04f; // 4 cm sampling cells, NOT accuracy
 
-    // Diagnostic chunk colors, not semantic labels.
-    void setColor(float r, float g, float b) { color_[0]=r; color_[1]=g; color_[2]=b; }
-    bool add(const XrVector3f& p) {
-        if (full() || !std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z) ||
-            std::abs(p.x) > 10000 || std::abs(p.y) > 10000 || std::abs(p.z) > 10000) return false;
+    static constexpr uint32_t kInvalidIndex = std::numeric_limits<uint32_t>::max();
+
+    // Exact V0.15 voxel sampling/first observation positions, now with a stable
+    // vertex index for the mesh. No extra distance limit or spatial chunks.
+    uint32_t indexFor(const XrVector3f& p) {
+        if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z) ||
+            std::abs(p.x) > 10000 || std::abs(p.y) > 10000 || std::abs(p.z) > 10000)
+            return kInvalidIndex;
         const Key key{static_cast<int32_t>(std::floor(p.x / kVoxelSize)),
                       static_cast<int32_t>(std::floor(p.y / kVoxelSize)),
                       static_cast<int32_t>(std::floor(p.z / kVoxelSize))};
-        if (!cells_.insert(key).second) return false;
-        vertices_.insert(vertices_.end(), {p.x, p.y, p.z, color_[0], color_[1], color_[2]});
-        return true;
+        auto existing = cells_.find(key);
+        if (existing != cells_.end()) return existing->second;
+        if (full()) return kInvalidIndex;
+        const uint32_t index = static_cast<uint32_t>(size());
+        cells_.emplace(key, index);
+        vertices_.insert(vertices_.end(), {p.x, p.y, p.z, 0.28f, 1.0f, 0.48f});
+        return index;
+    }
+
+    bool add(const XrVector3f& p) {
+        const size_t before = size();
+        indexFor(p);
+        return size() != before;
     }
     void clear() { cells_.clear(); vertices_.clear(); }
     bool full() const { return size() >= kMaxPoints; }
@@ -78,7 +94,6 @@ private:
                    (static_cast<uint32_t>(k.z) * 83492791u);
         }
     };
-    float color_[3] = {0.28f, 1.0f, 0.48f};
-    std::unordered_set<Key, Hash> cells_;
+    std::unordered_map<Key, uint32_t, Hash> cells_;
     std::vector<float> vertices_;
 };

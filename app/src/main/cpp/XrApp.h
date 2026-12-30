@@ -22,7 +22,7 @@
 #include "Passthrough.h"
 #include "SceneCapture.h"
 #include "LiveDepthScanner.h"
-#include "MultiAnchorMap.h"
+#include "ScanWorldLock.h"
 #include "ScanBoundary.h"
 #include "Renderer.h"
 #include "RoomMeshLoader.h"
@@ -76,6 +76,7 @@ private:
     void updateDisplayMode();
     void updateSceneCapture(XrTime displayTime);
     void updateLiveScan(XrTime displayTime);
+    void updateLiveSurface(XrTime displayTime);
     void applyScanSpaceChanges(XrTime displayTime);
 
     android_app* app_ = nullptr;
@@ -121,6 +122,11 @@ private:
     XrTime refreshAfter_ = 0;
     bool wantPassthrough_ = true;
     MeshDisplayMode meshDisplayMode_ = MeshDisplayMode::Wireframe;
+    // X cycles the live surface independently from the saved Meta scene.
+    enum class LiveView { Wireframe, Solid, Both, Points };
+    LiveView liveView_ = LiveView::Wireframe;
+    uint64_t uploadedSurfaceRevision_ = 0;
+    XrTime nextSurfaceUpload_ = 0;
 
     uint32_t viewCount_ = 0;
     std::vector<XrViewConfigurationView> viewConfigs_;
@@ -132,10 +138,12 @@ private:
     Passthrough passthrough_;
     SceneCapture sceneCapture_;
     LiveDepthScanner liveScanner_;
-    MultiAnchorMap liveMap_;
+    ScanWorldLock scanWorldLock_;
     ScanBoundary scanBoundary_;
     RoomMeshLoader roomMesh_;
     Player player_;
     GpuMesh sceneMesh_;
+    GpuMesh livePoints_;
+    GpuMesh liveSurface_;
 };
 
