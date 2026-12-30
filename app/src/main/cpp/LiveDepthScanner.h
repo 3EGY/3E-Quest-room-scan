@@ -17,6 +17,17 @@ public:
     LiveDepthScanner& operator=(const LiveDepthScanner&) = delete;
 
     bool initialize(XrInstance instance, XrSystemId system, XrSession session, bool extensionEnabled);
+    bool openArchive(const std::string& dir) {
+        ScanArchive archive;const bool loaded=archive.load(dir);
+        if(loaded){
+            for(size_t i=0;i+5<archive.raw.size();i+=6)
+                cloud_.indexFor({archive.raw[i],archive.raw[i+1],archive.raw[i+2]});
+        }
+        surfaceWorker_.configureArchive(dir,loaded?std::move(archive.mesh):RoomMeshData{},cloud_.vertices());
+        surfaceWorker_.start();
+        return loaded;
+    }
+    void checkpoint(){surfaceWorker_.checkpoint(cloud_.vertices());}
     bool start();
     void stop();
     void shutdown();
@@ -29,6 +40,7 @@ public:
     void rebase(const XrPosef& pose) {
         cloud_.rebase(pose);
         surfaceWorker_.rebase(pose);
+        checkpoint();
     }
 
     // Only call within xrBeginFrame / xrEndFrame. Captures at a modest rate.
@@ -49,6 +61,7 @@ private:
     bool handRemoval_ = false;
     XrTime nextSample_ = 0;
     unsigned sampleCount_ = 0;
+    XrTime nextCheckpoint_=0;
     unsigned failures_ = 0;
     std::vector<GLuint> textures_;
     GLuint packProgram_ = 0, packVao_ = 0, packTexture_ = 0, packFbo_ = 0, sampler_ = 0;

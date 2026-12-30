@@ -1,6 +1,19 @@
 package com.example.neonroom;
 
 import android.app.Activity;
+import android.app.AlertDialog;
+import android.os.Handler;
+import android.os.Looper;
+import android.widget.AdapterView;
+import android.widget.ArrayAdapter;
+import android.widget.EditText;
+import android.widget.Spinner;
+import android.view.View;
+import org.json.JSONObject;
+import java.nio.file.Files;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Comparator;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.graphics.Color;
@@ -45,6 +58,94 @@ public class MainActivity extends Activity {
     private boolean permissionRequestPending;
     private boolean launchInProgress;
     private LogServer logServer;
+    private final Handler handler=new Handler(Looper.getMainLooper());
+    private final Runnable refreshTask=new Runnable(){public void run(){ refreshProject();handler.postDelayed(this,3000); }};
+    private File selectedProject;
+    private Spinner projectPicker;
+    private ScanPlanView planView;
+    private TextView projectStatus;
+    private ScrollView logScroll;
+    private final ArrayList<File> projects=new ArrayList<>();
+    private boolean updatingProjects=false;
+    private long planModified=-1,poseModified=-1;
+    private JSONObject lastPlan;
+    private float[] lastPose;
+    private File scanRoot(){File dir=new File(getFilesDir(),"scans");dir.mkdirs();return dir;}
+    private String readText(File file){
+        try{return new String(Files.readAllBytes(file.toPath()),StandardCharsets.UTF_8).trim();}
+        catch(Exception ignored){return "";}
+    }
+    private boolean writeText(File file,String value){
+        try {
+            File temp=new File(file.getParentFile(),file.getName()+".tmp");
+            Files.write(temp.toPath(),value.getBytes(StandardCharsets.UTF_8));
+            return temp.renameTo(file);
+        }catch(Exception ex){Log.w(TAG,"Write error "+ex);return false;}
+    }
+    private File createProject(String label){
+        String id="room-"+java.util.UUID.randomUUID();
+        File project=new File(scanRoot(),id);
+        if(!project.mkdir()||!writeText(new File(project,"name.txt"),label))return null;
+        return project;
+    }
+    private void selectProject(File project) {
+        selectedProject=project;planModified=poseModified=-1;lastPlan=null;lastPose=null;
+        refreshProject();updateStartButton();
+    }
+    private void populateProjects(File prefer){
+        updatingProjects=true;projects.clear();
+        File[] list=scanRoot().listFiles(File::isDirectory);
+        if(list!=null){Arrays.sort(list,Comparator.comparingLong(File::lastModified).reversed());projects.addAll(Arrays.asList(list));}
+        if(projects.isEmpty()){
+            File created=createProject("Room 1");if(created!=null)projects.add(created);
+        }
+        ArrayList<String> names=new ArrayList<>();int selection=0;
+        for(int i=0;i<projects.size();i++){
+            File p=projects.get(i);String name=readText(new File(p,"name.txt"));
+            names.add(name.isEmpty()?p.getName():name);if(p.equals(prefer))selection=i;
+        }
+        ArrayAdapter<String> adapter=new ArrayAdapter<>(this,android.R.layout.simple_spinner_item,names);
+        adapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
+        projectPicker.setAdapter(adapter);
+        if(!projects.isEmpty()){projectPicker.setSelection(selection);selectProject(projects.get(selection));}
+        else selectProject(null);
+        updatingProjects=false;
+    }
+    private void newProject(){
+        EditText input=new EditText(this);input.setSingleLine(true);input.setText("Room "+(projects.size()+1));
+        new AlertDialog.Builder(this).setTitle("New independent scan").setMessage("Your previous project is kept. New projects have their own spatial anchor; they are not automatically merged.")
+            .setView(input).setNegativeButton("Cancel",null).setPositiveButton("Create",(d,which)->{
+                String label=input.getText().toString().trim();
+                if(label.isEmpty())label="Room "+(projects.size()+1);
+                File project=createProject(label);
+                if(project!=null)populateProjects(project);else projectStatus.setText("Could not create project.");
+            }).show();
+    }
+    private void refreshProject(){
+        if(projectStatus==null||selectedProject==null)return;
+        File plan=new File(selectedProject,"plan.json"),pose=new File(selectedProject,"pose.txt");
+        try {
+            if(plan.lastModified()!=planModified){
+                planModified=plan.lastModified();lastPlan=plan.exists()?new JSONObject(readText(plan)):null;
+            }
+            if(pose.lastModified()!=poseModified){
+                poseModified=pose.lastModified();lastPose=null;
+                String[] xyz=readText(pose).split("\\s+");
+                if(xyz.length==3)lastPose=new float[]{Float.parseFloat(xyz[0]),Float.parseFloat(xyz[1]),Float.parseFloat(xyz[2])};
+            }
+        }catch(Exception ignored){}
+        if(planView!=null)planView.update(lastPlan,lastPose);
+        String status=readText(new File(selectedProject,"localization.txt"));
+        if(status.isEmpty())status="Ready to scan. No saved checkpoint yet.";
+        if(lastPlan!=null){
+            status+="\n"+lastPlan.optInt("points")+" raw points  •  "+lastPlan.optInt("triangles")+" triangles   |   "+lastPlan.optInt("confirmed")+" confirmed vertices"
+                +"\n"+lastPlan.optInt("rejected")+" rejected faces  •  "+lastPlan.optInt("reductions")+" mesh reductions";
+            if(lastPlan.optBoolean("capacity"))status+="\nMesh capacity reached. Use a new independent project for more space.";
+        }
+        if(lastPose!=null)status+=String.format(java.util.Locale.US,"\nLast tracked position: X %.2f, Y %.2f, Z %.2f m",lastPose[0],lastPose[1],lastPose[2]);
+        projectStatus.setText(status);
+        if(startButton!=null)startButton.setText(new File(selectedProject,"scan.bin").exists()?"Resume selected scan":"Start selected scan");
+    }
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -74,10 +175,14 @@ public class MainActivity extends Activity {
         launchInProgress = false;
         updateStartButton();
         refreshLog();
+        refreshProject();
+        handler.removeCallbacks(refreshTask);handler.postDelayed(refreshTask,3000);
     }
+    @Override protected void onPause(){handler.removeCallbacks(refreshTask);super.onPause();}
 
     @Override
     protected void onDestroy() {
+        handler.removeCallbacks(refreshTask);
         if (logServer != null) {
             logServer.stop();
         }
@@ -99,45 +204,44 @@ public class MainActivity extends Activity {
     }
 
     private void buildUi() {
-        final TextView title = new TextView(this);
-        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 20);
-        title.setTextColor(Color.WHITE);
-        title.setText("Neon Room " + versionName());
-
-        final TextView hint = new TextView(this);
-        hint.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
-        hint.setTextColor(Color.LTGRAY);
-        hint.setText("LIVE SCAN: Right index trigger = start / pause / resume. Hold left index trigger 2 sec = clear points.\n"
-                + "Point-cloud prototype: look around slowly in MR, move between nearby areas without closing the app.\n"
-                + "A: MR / VR. X: saved mesh display. B: Meta Space Setup. Y: return to / reload saved room.\n"
-                + "Live scan is temporary; not a finished mesh or file export. Log: http://127.0.0.1:8321");
-
-        logView = new TextView(this);
-        logView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
-        logView.setTextColor(Color.WHITE);
-        logView.setTypeface(Typeface.MONOSPACE);
-        logView.setText(readLog());
-
-        final ScrollView scroll = new ScrollView(this);
-        scroll.addView(logView);
-
-        startButton = new Button(this);
-        startButton.setText("Start Room Viewer");
-        startButton.setOnClickListener(v -> startNativeActivity());
-
-        final LinearLayout root = new LinearLayout(this);
-        root.setOrientation(LinearLayout.VERTICAL);
-        root.setPadding(28, 28, 28, 28);
-        root.addView(title);
-        root.addView(startButton);
-        root.addView(hint);
-        root.addView(
-                scroll,
-                new LinearLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT,
-                        0,
-                        1.0f));
+        final TextView title=new TextView(this);
+        title.setTextSize(22);title.setTextColor(Color.WHITE);title.setText("Neon Room  "+versionName());
+        projectPicker=new Spinner(this);
+        projectPicker.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener(){
+            public void onItemSelected(AdapterView<?> a,View v,int i,long id){
+                if(!updatingProjects&&i>=0&&i<projects.size())selectProject(projects.get(i));
+            }
+            public void onNothingSelected(AdapterView<?> a){}
+        });
+        startButton=new Button(this);startButton.setText("Start scan");startButton.setOnClickListener(v->startNativeActivity());
+        Button newButton=new Button(this);newButton.setText("New scan");newButton.setOnClickListener(v->newProject());
+        Button refreshButton=new Button(this);refreshButton.setText("Refresh");refreshButton.setOnClickListener(v->{refreshProject();refreshLog();});
+        Button logButton=new Button(this);logButton.setText("Log");logButton.setOnClickListener(v->{
+            refreshLog();boolean show=logScroll.getVisibility()!=View.VISIBLE;
+            logScroll.setVisibility(show?View.VISIBLE:View.GONE);planView.setVisibility(show?View.GONE:View.VISIBLE);
+            logButton.setText(show?"Plan":"Log");
+        });
+        LinearLayout actions=new LinearLayout(this);actions.setOrientation(LinearLayout.HORIZONTAL);
+        actions.addView(startButton,new LinearLayout.LayoutParams(0,-2,2));
+        actions.addView(newButton,new LinearLayout.LayoutParams(0,-2,1));
+        actions.addView(refreshButton,new LinearLayout.LayoutParams(0,-2,1));
+        actions.addView(logButton,new LinearLayout.LayoutParams(0,-2,1));
+        projectStatus=new TextView(this);projectStatus.setTextColor(Color.LTGRAY);projectStatus.setTextSize(13);
+        planView=new ScanPlanView(this);
+        logView=new TextView(this);logView.setTextColor(Color.WHITE);logView.setTextSize(12);logView.setTypeface(Typeface.MONOSPACE);
+        logScroll=new ScrollView(this);logScroll.addView(logView);logScroll.setVisibility(View.GONE);
+        TextView legend=new TextView(this);legend.setTextSize(12);legend.setTextColor(Color.LTGRAY);
+        legend.setText("Plan: teal = measured wall candidate, dashed amber = possible door, dashed blue = possible window. Opening labels are estimates.\n"
+            +"VR: Right trigger start/pause; X display; yellow unconfirmed, green confirmed, red depth conflict. Hold left trigger 2s to clear; hold BOTH triggers 2s to save and return here.");
+        LinearLayout root=new LinearLayout(this);root.setOrientation(LinearLayout.VERTICAL);root.setPadding(24,16,24,16);
+        root.setBackgroundColor(Color.rgb(22,29,37));root.addView(title);root.addView(projectPicker);root.addView(actions);root.addView(projectStatus);
+        root.addView(planView,new LinearLayout.LayoutParams(-1,0,1));
+        root.addView(logScroll,new LinearLayout.LayoutParams(-1,0,1));root.addView(legend);
         setContentView(root);
+        String active=readText(new File(getFilesDir(),"active_scan.txt"));
+        File prefer=active.startsWith("room-")&&!active.contains("/")?new File(scanRoot(),active):null;
+        populateProjects(prefer);
+        refreshLog();
     }
 
     private void showFallbackScreen(RuntimeException exception) {
@@ -217,12 +321,16 @@ public class MainActivity extends Activity {
 
     private void updateStartButton() {
         if (startButton != null) {
-            startButton.setEnabled(!permissionRequestPending && !launchInProgress);
+            startButton.setEnabled(!permissionRequestPending && !launchInProgress && selectedProject!=null);
         }
     }
 
     private void startNativeActivity() {
         if (permissionRequestPending || launchInProgress) {
+            return;
+        }
+        if(selectedProject==null||!writeText(new File(getFilesDir(),"active_scan.txt"),selectedProject.getName())){
+            if(projectStatus!=null)projectStatus.setText("Cannot select project storage.");
             return;
         }
         launchInProgress = true;

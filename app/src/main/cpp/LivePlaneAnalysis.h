@@ -14,6 +14,7 @@ struct LivePlaneCandidate {
     float offset=0;
     float observedArea=0;
     float spanU=0, spanV=0;
+    float minU=0,maxU=0,minV=0,maxV=0;
     size_t supportingSamples=0;
 };
 
@@ -49,6 +50,8 @@ inline std::vector<LivePlaneCandidate> FindLivePlanes(const RoomMeshData& mesh) 
     for(size_t t=0;t<triangleCount;t+=stride){
         const uint32_t a=mesh.triangleIndices[t*3],b=mesh.triangleIndices[t*3+1],c=mesh.triangleIndices[t*3+2];
         if(a>=mesh.vertexCount()||b>=mesh.vertexCount()||c>=mesh.vertexCount())continue;
+        auto conflict=[&](uint32_t x){return mesh.vertices[x*6+3]>.9f&&mesh.vertices[x*6+4]<.4f;};
+        if(conflict(a)||conflict(b)||conflict(c))continue;
         const auto p=vertex(a),q=vertex(b),r=vertex(c);
         const float x=q.x-p.x,y=q.y-p.y,z=q.z-p.z,u=r.x-p.x,v=r.y-p.y,w=r.z-p.z;
         const XrVector3f cross{y*w-z*v,z*u-x*w,x*v-y*u};
@@ -83,7 +86,7 @@ inline std::vector<LivePlaneCandidate> FindLivePlanes(const RoomMeshData& mesh) 
     std::sort(ordered.begin(),ordered.end(),[](const Seed& a,const Seed& b){return a.weight>b.weight;});
     std::vector<WorkPlane> candidates;
     for(const auto& seed:ordered){
-        if(candidates.size()>=12)break;
+        if(candidates.size()>=48)break;
         const auto n=normalize(seed.normalSum);
         const XrVector3f center{seed.centerSum.x/seed.weight,seed.centerSum.y/seed.weight,seed.centerSum.z/seed.weight};
         const float d=dot(n,center);
@@ -124,9 +127,10 @@ inline std::vector<LivePlaneCandidate> FindLivePlanes(const RoomMeshData& mesh) 
     for(auto& work:candidates){
         auto p=work.p;
         if(p.observedArea<.30f||p.supportingSamples<20)continue;
-        p.normal=normalize(work.normalSum);
+        // Preserve the fitted candidate basis used for its measured extents.
         p.offset=dot(p.normal,{work.centerSum.x/p.observedArea,work.centerSum.y/p.observedArea,work.centerSum.z/p.observedArea});
         p.spanU=work.maxU-work.minU;p.spanV=work.maxV-work.minV;
+        p.minU=work.minU;p.maxU=work.maxU;p.minV=work.minV;p.maxV=work.maxV;
         result.push_back(p);
     }
     std::sort(result.begin(),result.end(),[](const auto& a,const auto& b){return a.observedArea>b.observedArea;});

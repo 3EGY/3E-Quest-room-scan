@@ -34,7 +34,7 @@ inline bool DecodeDepthPoint(float depth, float u, float v, float nearZ, float f
 
 class ScanPointCloud {
 public:
-    static constexpr size_t kMaxPoints = 300000;
+    static constexpr size_t kMaxPoints = 600000;
     static constexpr float kVoxelSize = 0.04f; // 4 cm sampling cells, NOT accuracy
 
     static constexpr uint32_t kInvalidIndex = std::numeric_limits<uint32_t>::max();

@@ -3,6 +3,9 @@
 #include <algorithm>
 #include <chrono>
 #include <cstring>
+#include <fstream>
+#include <cctype>
+#include <sys/stat.h>
 
 #include "Log.h"
 #include "Math3D.h"
@@ -85,7 +88,20 @@ bool XrApp::initialize(android_app* app) {
 
     sceneCapture_.initialize(instance_, session_, sceneCaptureExtension_);
     liveScanner_.initialize(instance_, systemId_, session_, depthExtension_);
-    scanWorldLock_.initialize(instance_, systemId_, session_, spatialEntityExtension_);
+    std::string scanDir;
+    if(app_->activity->internalDataPath){
+        const std::string root=app_->activity->internalDataPath;
+        std::ifstream selected(root+"/active_scan.txt");
+        std::string id;selected>>id;
+        if(!id.empty()&&id.size()<80&&std::all_of(id.begin(),id.end(),[](unsigned char c){return std::isalnum(c)||c=='-'||c=='_';})){
+            scanDir=root+"/scans/"+id;
+            std::ifstream checkpoint(scanDir+"/scan.bin",std::ios::binary);
+            showLiveScan_=checkpoint.good(); // corrupt archive is also blocked, not overwritten
+        }
+    }
+    bool loaded=liveScanner_.openArchive(scanDir);
+    scanWorldLock_.initialize(instance_, systemId_, session_, spatialEntityExtension_,anchorStorageExtension_,sceneQueryExtension_,scanDir,showLiveScan_);
+    if(loaded)renderer_.uploadPointCloud(liveScanner_.cloud().vertices(),livePoints_);
     scanBoundary_.initialize(instance_, systemId_, session_, boundaryVisibilityExtension_);
 
     // Input is optional: the scene still renders without controllers.
@@ -236,6 +252,7 @@ bool XrApp::createInstance() {
         {XR_META_BOUNDARY_VISIBILITY_EXTENSION_NAME, &boundaryVisibilityExtension_},
         {XR_EXT_LOCAL_FLOOR_EXTENSION_NAME, &localFloorExtension_},
         {XR_FB_SPATIAL_ENTITY_EXTENSION_NAME, &spatialEntityExtension_},
+        {XR_FB_SPATIAL_ENTITY_STORAGE_EXTENSION_NAME,&anchorStorageExtension_},
         {XR_FB_SPATIAL_ENTITY_QUERY_EXTENSION_NAME, &sceneQueryExtension_},
         {XR_META_SPATIAL_ENTITY_DISCOVERY_EXTENSION_NAME, &sceneDiscoveryExtension_},
         {XR_FB_SCENE_EXTENSION_NAME, &sceneExtension_},
@@ -274,6 +291,13 @@ bool XrApp::createInstance() {
     createInfo.enabledExtensionNames = enabledExtensionPointers_.data();
 
     XrResult result = xrCreateInstance(&createInfo, &instance_);
+    if (XR_FAILED(result) && anchorStorageExtension_) {
+        anchorStorageExtension_=false;instance_=XR_NULL_HANDLE;
+        enabledExtensionNames_.erase(std::remove(enabledExtensionNames_.begin(),enabledExtensionNames_.end(),XR_FB_SPATIAL_ENTITY_STORAGE_EXTENSION_NAME),enabledExtensionNames_.end());
+        enabledExtensionPointers_.clear();for(const auto& name:enabledExtensionNames_)enabledExtensionPointers_.push_back(name.c_str());
+        createInfo.enabledExtensionCount=uint32_t(enabledExtensionPointers_.size());createInfo.enabledExtensionNames=enabledExtensionPointers_.data();
+        result=xrCreateInstance(&createInfo,&instance_);
+    }
     if (XR_FAILED(result) && (boundaryVisibilityExtension_ || localFloorExtension_)) {
         LOGW("xrCreateInstance with wide-area extensions failed: %d; retry without them", (int)result);
         boundaryVisibilityExtension_ = false;
@@ -616,11 +640,15 @@ void XrApp::pollEvents() {
                 break;
             }
 
+            case XR_TYPE_EVENT_DATA_SPACE_SAVE_COMPLETE_FB:
+                scanWorldLock_.handleEvent(event);
+                break;
             case XR_TYPE_EVENT_DATA_SPACE_QUERY_RESULTS_AVAILABLE_FB:
             case XR_TYPE_EVENT_DATA_SPACE_QUERY_COMPLETE_FB:
             case XR_TYPE_EVENT_DATA_SPACE_DISCOVERY_RESULTS_AVAILABLE_META:
             case XR_TYPE_EVENT_DATA_SPACE_DISCOVERY_COMPLETE_META:
             case XR_TYPE_EVENT_DATA_SPACE_SET_STATUS_COMPLETE_FB:
+                scanWorldLock_.handleEvent(event);
                 roomMesh_.handleEvent(event);
                 break;
 
@@ -638,7 +666,7 @@ void XrApp::handleSessionStateChanged(const XrEventDataSessionStateChanged& stat
         // Require release before accepting a new trigger after regaining focus.
         rightTriggerLatched_ = true;
         leftClearLatched_ = true;
-        leftTriggerSince_ = 0;
+        leftTriggerSince_ = 0;bothTriggersSince_=0;
     }
     LOGI("Session state: %s", status());
 
@@ -666,6 +694,7 @@ void XrApp::handleSessionStateChanged(const XrEventDataSessionStateChanged& stat
                 sessionRunning_ = false;
                 xrEndSession(session_);
                 LOGI("Session stopped");
+                if(exitSessionSent_)exitRequested_=true;
             }
             break;
         }
@@ -778,6 +807,17 @@ void XrApp::updateLiveScan(XrTime displayTime) {
     // The right index trigger starts/pauses/resumes the independent recording.
     // Leave the normal real-room capture button bindings unchanged.
     const float right = player_.right().trigger;
+    // Both triggers deliberately held together returns to the 2D plan.
+    // Give the gesture precedence over both the start and destructive clear.
+    if(player_.left().trigger>.75f&&right>.75f) {
+        leftTriggerSince_=0;rightTriggerLatched_=true;leftClearLatched_=true;
+        if(!bothTriggersSince_)bothTriggersSince_=displayTime;
+        if(displayTime-bothTriggersSince_>=2000000000LL&&!exitSessionSent_){
+            liveScanner_.stop();liveScanner_.checkpoint();requestLauncher_=true;
+        }
+        return;
+    }
+    bothTriggersSince_=0;
     if (right < 0.35f) rightTriggerLatched_ = false;
     if (right > 0.75f && !rightTriggerLatched_) {
         rightTriggerLatched_ = true;
@@ -785,9 +825,11 @@ void XrApp::updateLiveScan(XrTime displayTime) {
             liveScanner_.stop();
         } else if (sceneCapture_.pending() || captureLaunchRequested_) {
             LOGW("Finish the system capture first, then use the live scan trigger");
+        } else if (scanWorldLock_.restoring()) {
+            showLiveScan_=true;LOGW("Saved anchor not localized. Return near the original scan or choose a new project in launcher.");
         } else if (!liveScanner_.available()) {
             LOGW("LIVE SCAN unavailable on this runtime");
-        } else if (!liveTrackingValid_ || liveScanner_.full()) {
+        } else if (!liveTrackingValid_) {
             showLiveScan_ = true;
             LOGW("LIVE SCAN cannot append; hold the left trigger to clear");
         } else {
@@ -817,7 +859,7 @@ void XrApp::updateLiveScan(XrTime displayTime) {
                 leftClearLatched_ = true;
                 liveScanner_.clear();
                 scanBoundary_.restore();
-                scanWorldLock_.reset();
+                scanWorldLock_.clearProject();
                 liveTrackingValid_ = true;
                 renderer_.uploadPointCloud(liveScanner_.cloud().vertices(), livePoints_);
                 renderer_.destroyMesh(liveSurface_);
@@ -829,7 +871,7 @@ void XrApp::updateLiveScan(XrTime displayTime) {
             leftTriggerSince_ = 0;
         }
     }
-    if ((!passthrough_.active() || liveScanner_.full()) && liveScanner_.active())
+    if (!passthrough_.active() && liveScanner_.active())
         liveScanner_.stop();
 
     if (showLiveScan_ && liveTrackingValid_ && liveScanner_.active()) {
@@ -957,7 +999,10 @@ void XrApp::renderFrame() {
 
         if (posesValid) {
             applyScanSpaceChanges(frameState.predictedDisplayTime);
-            scanWorldLock_.locate(referenceSpace_, frameState.predictedDisplayTime);
+            if(sessionState_==XR_SESSION_STATE_FOCUSED) {
+                scanWorldLock_.locate(referenceSpace_, frameState.predictedDisplayTime);
+                scanWorldLock_.writeHead(views[0].pose.position,frameState.predictedDisplayTime);
+            }
             player_.setHeadPose(views[0].pose);
             player_.sync(frameState.predictedDisplayTime);
             updateDisplayMode();
@@ -1089,6 +1134,12 @@ void XrApp::renderFrame() {
         !captureLaunchRequested_ && !sceneCapture_.pending();
     scanBoundary_.update(boundaryEligible, frameState.predictedDisplayTime);
 
+    if(requestLauncher_&&!exitSessionSent_) {
+        requestLauncher_=false;exitSessionSent_=true;scanBoundary_.restore();
+        const auto result=xrRequestExitSession(session_);
+        LOGI("Return to plan requested: %d",(int)result);
+        if(XR_FAILED(result))exitRequested_=true;
+    }
     if (captureLaunchRequested_ && sessionState_ == XR_SESSION_STATE_FOCUSED &&
         XR_SUCCEEDED(endResult) && submitted) {
         captureLaunchRequested_ = false;

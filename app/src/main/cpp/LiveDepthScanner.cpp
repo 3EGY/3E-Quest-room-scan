@@ -178,7 +178,7 @@ bool LiveDepthScanner::prepareProvider() {
 
 bool LiveDepthScanner::start() {
     if (running_) return true;
-    if (!available_ || full()) return false;
+    if (!available_) return false;
     if (!prepareGpu() || !prepareProvider()) return false;
     const XrResult result = startProvider_(provider_);
     if (XR_FAILED(result)) {
@@ -203,6 +203,7 @@ bool LiveDepthScanner::start() {
 void LiveDepthScanner::stop() {
     if (!running_) return;
     running_ = false;
+    checkpoint();
     const XrResult result = stopProvider_(provider_);
     LOGI("LIVE SCAN paused, points=%zu, stop=%d", cloud_.size(), (int)result);
     if (XR_FAILED(result)) destroyProvider();
@@ -237,6 +238,7 @@ void LiveDepthScanner::shutdown() {
     stop();
     destroyProvider();
     destroyGpu();
+    checkpoint();
     surfaceWorker_.stop();
     cloud_.clear();
     depthGrid_.clear();
@@ -279,7 +281,7 @@ bool LiveDepthScanner::readTexture(GLuint texture, int eye) {
 }
 
 bool LiveDepthScanner::sample(XrSpace space, XrTime displayTime, const Mat4* cloudFromReference) {
-    if (!running_ || full() || displayTime < nextSample_) return false;
+    if (!running_ || displayTime < nextSample_) return false;
     nextSample_ = displayTime + kSampleInterval;
     XrEnvironmentDepthImageAcquireInfoMETA info{XR_TYPE_ENVIRONMENT_DEPTH_IMAGE_ACQUIRE_INFO_META};
     info.space = space;
@@ -313,8 +315,8 @@ bool LiveDepthScanner::sample(XrSpace space, XrTime displayTime, const Mat4* clo
     const auto& view = image.views[0];
     std::fill(depthGrid_.begin(), depthGrid_.end(), DepthGridSample{});
     // Camera pose and FOV are from the depth image, not the newer display-eye pose.
-    for (int y = 0; y < kReadSize && !cloud_.full(); ++y) {
-        for (int x = 0; x < kReadSize && !cloud_.full(); ++x) {
+    for (int y = 0; y < kReadSize; ++y) {
+        for (int x = 0; x < kReadSize; ++x) {
             const size_t i = (y * kReadSize + x) * 4;
             const uint32_t n = uint32_t(packed_[i]) |
                 (uint32_t(packed_[i+1]) << 8u) | (uint32_t(packed_[i+2]) << 16u);
@@ -330,16 +332,15 @@ bool LiveDepthScanner::sample(XrSpace space, XrTime displayTime, const Mat4* clo
                          m[2]*p.x + m[6]*p.y + m[10]*p.z + m[14]};
                 }
                 const uint32_t index=cloud_.indexFor(p);
-                if (index!=ScanPointCloud::kInvalidIndex) {
-                    depthGrid_[y*kReadSize+x]={index,p,axial};
-                }
+                depthGrid_[y*kReadSize+x]={index==ScanPointCloud::kInvalidIndex?0u:index,p,axial};
             }
         }
     }
-    surfaceWorker_.submit(depthGrid_,kReadSize,kReadSize);
-    if (++sampleCount_ == 1 || sampleCount_ % 8 == 0 || full())
+    surfaceWorker_.submit(depthGrid_,kReadSize,kReadSize,DepthObservation::make(view.pose,view.fov,cloudFromReference));
+    if(displayTime>=nextCheckpoint_){checkpoint();nextCheckpoint_=displayTime+5000000000LL;}
+    if (++sampleCount_ == 1 || sampleCount_ % 8 == 0  )
         LOGI("LIVE SCAN sample=%u added=%zu total=%zu near=%g far=%g",
              sampleCount_, cloud_.size() - before, cloud_.size(), image.nearZ, image.farZ);
-    if (full()) LOGW("Live scan point budget reached; capture paused until cleared");
+    if (full() && before<cloud_.size()) LOGW("Live scan raw point capacity reached; mesh capture continues");
     return cloud_.size() != before;
 }

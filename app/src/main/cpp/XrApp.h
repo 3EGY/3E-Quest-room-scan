@@ -101,6 +101,7 @@ private:
 
     // Which of the optional scene extensions the runtime granted.
     bool spatialEntityExtension_ = false;
+    bool anchorStorageExtension_=false;
     bool sceneQueryExtension_ = false;
     bool sceneDiscoveryExtension_ = false;
     bool sceneExtension_ = false;
@@ -116,6 +117,8 @@ private:
     bool leftClearLatched_ = false;
     bool liveTrackingValid_ = true;
     XrTime leftTriggerSince_ = 0;
+    XrTime bothTriggersSince_=0;
+    bool requestLauncher_=false,exitSessionSent_=false;
     std::vector<XrEventDataReferenceSpaceChangePending> scanSpaceChanges_;
     bool captureLaunchRequested_ = false;
     bool refreshRequested_ = false;
