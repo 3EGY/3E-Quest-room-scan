@@ -1,14 +1,5 @@
-// Entry point of the NativeActivity (see android.app.lib_name in the manifest).
-// All real work lives in XrApp, Renderer, RoomMeshLoader and Player.
-//
-// Main loop rules:
-//   1. Android lifecycle events are drained on every iteration, non-blocking,
-//      even while the OpenXR session is still starting up.
-//   2. Nothing in the loop waits for the headset. A frame is submitted only
-//      while the headset actually shows the app, so a session that never
-//      becomes visible can no longer freeze the main thread (ANR).
-//   3. When no frame is due the loop sleeps a little instead of spinning.
-
+// NativeActivity entry point. Keep Android's lifecycle event pump alive before
+// XR initialization and after any startup failure, until APP_CMD_DESTROY.
 #include <android_native_app_glue.h>
 
 #include <chrono>
@@ -20,13 +11,19 @@
 
 namespace {
 
-constexpr int kIdleSleepMs = 5;            // pause when there is no frame to submit
-constexpr int kHeartbeatSeconds = 5;       // how often to report a stuck start
-constexpr int kStartTimeoutSeconds = 20;   // give up if VR never starts
+using Clock = std::chrono::steady_clock;
+constexpr auto kIdleSleep = std::chrono::milliseconds(5);
+constexpr auto kHeartbeat = std::chrono::seconds(5);
+constexpr auto kLifecycleTimeout = std::chrono::seconds(30);
+constexpr auto kFirstFrameTimeout = std::chrono::seconds(30);
 
 struct EngineState {
     XrApp xr;
+    bool resumed = false;
     bool windowReady = false;
+    bool initializationAttempted = false;
+    bool initialized = false;
+    bool closing = false;
 };
 
 void OnAppCommand(android_app* app, int32_t command) {
@@ -34,11 +31,25 @@ void OnAppCommand(android_app* app, int32_t command) {
     if (engine == nullptr) {
         return;
     }
-
     switch (command) {
+        case APP_CMD_START:
+            LOGI("Activity started");
+            break;
+        case APP_CMD_RESUME:
+            engine->resumed = true;
+            LOGI("Activity resumed");
+            break;
+        case APP_CMD_PAUSE:
+            engine->resumed = false;
+            LOGI("Activity paused");
+            break;
+        case APP_CMD_STOP:
+            engine->resumed = false;
+            LOGI("Activity stopped");
+            break;
         case APP_CMD_INIT_WINDOW:
-            engine->windowReady = true;
-            LOGI("Native window ready");
+            engine->windowReady = (app->window != nullptr);
+            LOGI("Native window ready: %s", engine->windowReady ? "yes" : "no");
             break;
         case APP_CMD_TERM_WINDOW:
             engine->windowReady = false;
@@ -50,12 +61,6 @@ void OnAppCommand(android_app* app, int32_t command) {
         case APP_CMD_LOST_FOCUS:
             LOGI("Lost focus");
             break;
-        case APP_CMD_PAUSE:
-            LOGI("Paused");
-            break;
-        case APP_CMD_RESUME:
-            LOGI("Resumed");
-            break;
         case APP_CMD_DESTROY:
             LOGI("Activity destroy requested");
             break;
@@ -64,36 +69,33 @@ void OnAppCommand(android_app* app, int32_t command) {
     }
 }
 
-// Drains every pending Android lifecycle event without blocking.
-// Returns true when at least one event or callback was handled.
-bool DrainAndroidEvents(android_app* app) {
-    bool handled = false;
-
-    for (;;) {
+void DrainAndroidEvents(android_app* app) {
+    while (app->destroyRequested == 0) {
         int events = 0;
         android_poll_source* source = nullptr;
-        // Timeout 0: return at once when the queue is empty.
         const int ident =
             ALooper_pollOnce(0, nullptr, &events, reinterpret_cast<void**>(&source));
-
-        if (ident == ALOOPER_POLL_TIMEOUT || ident == ALOOPER_POLL_ERROR ||
-            ident == ALOOPER_POLL_WAKE) {
-            break;
+        if (ident == ALOOPER_POLL_TIMEOUT || ident == ALOOPER_POLL_ERROR) {
+            return;
         }
-
         if (source != nullptr) {
             source->process(app, source);
-            handled = true;
-        } else if (ident == ALOOPER_POLL_CALLBACK) {
-            handled = true;
         }
-
-        if (app->destroyRequested != 0) {
-            break;
-        }
+        // A wake or callback can be followed by more lifecycle commands.
     }
+}
 
-    return handled;
+void RequestClose(android_app* app, EngineState& engine, const char* reason) {
+    if (engine.closing) {
+        return;
+    }
+    engine.closing = true;
+    LOGW("Closing VR activity: %s", reason);
+    if (app->activity != nullptr) {
+        ANativeActivity_finish(app->activity);
+    }
+    // ANativeActivity_finish is asynchronous. Returning from android_main here
+    // would strand Android's onStart/onPause/onStop condition-variable waits.
 }
 
 }  // namespace
@@ -103,80 +105,92 @@ void android_main(android_app* app) {
     app->userData = &engine;
     app->onAppCmd = OnAppCommand;
 
-    // Log to a file first: the launcher activity shows that file on the next
-    // run, so a start that hangs can be read without adb or the headset menu.
-    if (app->activity != nullptr && app->activity->externalDataPath != nullptr) {
+    // MainActivity.getFilesDir() reads exactly the same internal log path.
+    // No dependency on scoped external-storage access.
+    if (app->activity != nullptr && app->activity->internalDataPath != nullptr) {
         const std::string logPath =
-            std::string(app->activity->externalDataPath) + "/neon.log";
+            std::string(app->activity->internalDataPath) + "/neon.log";
         DebugLogSetFilePath(logPath.c_str());
     }
 
-    // The launcher activity serves this file at http://127.0.0.1:8321, so the
-    // log can also be read in the headset browser while the app is open.
-    LOGI("android_main started");
-
-    // OpenXR renders into swapchain textures, so it does not need the Android
-    // window to exist yet.
-    if (!engine.xr.initialize(app)) {
-        LOGE("Could not start the OpenXR application");
-        engine.xr.shutdown();
-        // Never leave the headset with a frozen app: close the activity.
-        if (app->activity != nullptr) {
-            ANativeActivity_finish(app->activity);
-        }
-        return;
-    }
-
-    const auto startTime = std::chrono::steady_clock::now();
-    auto lastHeartbeat = startTime;
-    bool startTimedOut = false;
+    LOGI("Neon Room 0.10: android_main entered; waiting for Android lifecycle");
+    const auto launchTime = Clock::now();
+    auto xrStartTime = launchTime;
+    auto lastHeartbeat = launchTime;
 
     while (app->destroyRequested == 0) {
-        // 1. Android lifecycle first, on every iteration, before any XR work.
         DrainAndroidEvents(app);
         if (app->destroyRequested != 0) {
             break;
         }
 
-        // 2. OpenXR events (session state, scene query results). Non-blocking.
-        engine.xr.pollEvents();
-
-        // 3. One stereo frame, only while the headset shows this app.
-        bool rendered = false;
-        if (engine.xr.shouldRender()) {
-            engine.xr.renderFrame();
-            rendered = true;
+        // Allow the NDK glue to acknowledge onStart/onResume and window
+        // creation before the first potentially blocking XR operation.
+        if (!engine.closing && !engine.initializationAttempted &&
+            engine.resumed && engine.windowReady && app->window != nullptr) {
+            engine.initializationAttempted = true;
+            LOGI("Android lifecycle ready; initializing OpenXR");
+            engine.initialized = engine.xr.initialize(app);
+            xrStartTime = Clock::now();
+            lastHeartbeat = xrStartTime;
+            if (!engine.initialized) {
+                LOGE("OpenXR initialization failed; returning to launcher");
+                RequestClose(app, engine, "OpenXR initialization failed");
+            }
         }
 
-        // 4. No frame due: give the CPU back so the loop never spins.
-        if (!rendered) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(kIdleSleepMs));
+        if (engine.closing) {
+            std::this_thread::sleep_for(kIdleSleep);
+            continue;  // Pump lifecycle commands until the real APP_CMD_DESTROY.
         }
 
-        // 5. Heartbeat, so a start that never finishes is visible in the log.
-        const auto now = std::chrono::steady_clock::now();
-        if (now - lastHeartbeat > std::chrono::seconds(kHeartbeatSeconds)) {
+        bool ranFrame = false;
+        if (engine.initialized) {
+            engine.xr.pollEvents();
+            if (engine.xr.exitRequested()) {
+                RequestClose(app, engine, "OpenXR requested exit");
+                continue;
+            }
+            // The frame loop starts immediately after xrBeginSession. Actual
+            // drawing is controlled by XrFrameState::shouldRender.
+            if (engine.xr.shouldRunFrameLoop()) {
+                engine.xr.renderFrame();
+                ranFrame = true;
+            }
+        }
+
+        const auto now = Clock::now();
+        if (!engine.initializationAttempted && now - launchTime > kLifecycleTimeout) {
+            LOGE("Timed out waiting for activity resume/native window");
+            RequestClose(app, engine, "Android lifecycle timeout");
+        } else if (engine.initialized && !engine.xr.hasSubmittedFrame() &&
+                   now - xrStartTime > kFirstFrameTimeout) {
+            LOGE("No submitted XR frame after 30 seconds (state: %s)", engine.xr.status());
+            RequestClose(app, engine, "XR first frame timeout");
+        }
+
+        if (now - lastHeartbeat > kHeartbeat) {
             lastHeartbeat = now;
-            if (!engine.xr.isRunning()) {
-                LOGW("Still waiting for the VR session (state: %s)", engine.xr.status());
+            if (!engine.initializationAttempted) {
+                LOGI("Waiting for lifecycle: resumed=%d windowReady=%d",
+                     static_cast<int>(engine.resumed), static_cast<int>(engine.windowReady));
+            } else if (engine.initialized && !engine.xr.hasSubmittedFrame()) {
+                LOGI("Waiting for first XR frame: state=%s", engine.xr.status());
             }
         }
 
-        // 6. If VR never starts, close the VR activity. The headset then returns
-        //    to the launcher activity, which shows the log of this run.
-        if (!engine.xr.isRunning() && !startTimedOut &&
-            now - startTime > std::chrono::seconds(kStartTimeoutSeconds)) {
-            startTimedOut = true;
-            LOGE("No VR session after %d s. Closing the VR activity; the log is kept for the "
-                 "next start.",
-                 kStartTimeoutSeconds);
-            if (app->activity != nullptr) {
-                ANativeActivity_finish(app->activity);
-            }
-            break;
+        if (!ranFrame) {
+            std::this_thread::sleep_for(kIdleSleep);
         }
     }
 
-    LOGI("Shutting down");
-    engine.xr.shutdown();
+    // Only the Android glue owns destroyRequested. It has now received the
+    // actual destroy command. Destroy partially initialized XR resources too.
+    LOGI("Android destroy received; shutting down XR");
+    if (engine.initializationAttempted) {
+        engine.xr.shutdown();
+    }
+    LOGI("Native activity finished");
+    app->onAppCmd = nullptr;
+    app->userData = nullptr;
 }

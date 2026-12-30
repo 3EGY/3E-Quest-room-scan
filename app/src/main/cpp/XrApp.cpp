@@ -4,7 +4,6 @@
 #include <chrono>
 #include <cstring>
 
-#include "AndroidPermissions.h"
 #include "Log.h"
 #include "Math3D.h"
 
@@ -32,8 +31,14 @@ bool XrApp::initialize(android_app* app) {
     }
     app_ = app;
 
-    // Each step logs before it runs, so the debug log shows exactly where a
-    // start stops.
+    // Khronos Android loader needs a JavaVM and application context before
+    // enumerating instance extensions or creating the instance.
+    LOGI("Step 0/7: initializing the Android OpenXR loader");
+    if (!initializeLoader()) {
+        return false;
+    }
+
+    // Each step logs before it runs, so the log shows where startup stops.
     LOGI("Step 1/7: creating the OpenGL ES 3 context");
     if (!renderer_.initialize()) {
         LOGE("Renderer initialisation failed");
@@ -45,9 +50,8 @@ bool XrApp::initialize(android_app* app) {
         return false;
     }
 
-    // Ask the headset for the spatial data permission. MainActivity already did
-    // this, so the call normally returns at once; it stays as a safety net.
-    RequestSpatialDataPermission(app_);
+    // Spatial data permission is requested on the Java launcher UI thread
+    // before Start VR. Never request Android UI permissions from the XR thread.
 
     LOGI("Step 3/7: querying the headset");
     if (!createSystem()) {
@@ -90,10 +94,10 @@ void XrApp::shutdown() {
         roomMesh_.shutdown();
         player_.shutdown();
 
-        if (sessionRunning_) {
+        if (sessionRunning_ && sessionState_ == XR_SESSION_STATE_STOPPING) {
             xrEndSession(session_);
-            sessionRunning_ = false;
         }
+        sessionRunning_ = false;
 
         renderer_.destroyMesh(sceneMesh_);
         destroySwapchains();
@@ -115,16 +119,10 @@ void XrApp::shutdown() {
     renderer_.shutdown();
 }
 
-bool XrApp::shouldRender() const {
-    if (!sessionRunning_ || session_ == XR_NULL_HANDLE) {
-        return false;
-    }
-    // xrWaitFrame blocks until the compositor asks for a frame. While the app is
-    // only synchronized (not yet visible) or hidden behind the system UI, that
-    // call can wait for a long time, which is exactly what makes Android report
-    // "App isn't responding". So only draw while the headset shows us.
-    return sessionState_ == XR_SESSION_STATE_VISIBLE ||
-           sessionState_ == XR_SESSION_STATE_FOCUSED;
+bool XrApp::shouldRunFrameLoop() const {
+    // READY -> SYNCHRONIZED -> VISIBLE requires application frame synchronization.
+    // The runtime tells us whether to draw via XrFrameState::shouldRender.
+    return sessionRunning_ && session_ != XR_NULL_HANDLE && !exitRequested_;
 }
 
 const char* XrApp::status() const {
@@ -150,14 +148,44 @@ const char* XrApp::status() const {
     }
 }
 
+bool XrApp::initializeLoader() {
+    PFN_xrInitializeLoaderKHR initializeLoader = nullptr;
+    const XrResult lookup = xrGetInstanceProcAddr(
+        XR_NULL_HANDLE, "xrInitializeLoaderKHR",
+        reinterpret_cast<PFN_xrVoidFunction*>(&initializeLoader));
+    if (XR_FAILED(lookup) || initializeLoader == nullptr) {
+        LOGE("xrInitializeLoaderKHR lookup failed: %d", static_cast<int>(lookup));
+        return false;
+    }
+
+    XrLoaderInitInfoAndroidKHR loaderInfo{XR_TYPE_LOADER_INIT_INFO_ANDROID_KHR};
+    loaderInfo.applicationVM = app_->activity->vm;
+    loaderInfo.applicationContext = app_->activity->clazz;
+    const XrResult result = initializeLoader(
+        reinterpret_cast<const XrLoaderInitInfoBaseHeaderKHR*>(&loaderInfo));
+    if (XR_FAILED(result)) {
+        LOGE("xrInitializeLoaderKHR failed: %d", static_cast<int>(result));
+        return false;
+    }
+    LOGI("Android OpenXR loader initialized");
+    return true;
+}
+
 bool XrApp::createInstance() {
     uint32_t extensionCount = 0;
-    if (XR_FAILED(xrEnumerateInstanceExtensionProperties(nullptr, 0, &extensionCount, nullptr))) {
+    XrResult enumerateResult =
+        xrEnumerateInstanceExtensionProperties(nullptr, 0, &extensionCount, nullptr);
+    if (XR_FAILED(enumerateResult)) {
+        LOGE("xrEnumerateInstanceExtensionProperties(count) failed: %d",
+             static_cast<int>(enumerateResult));
         return false;
     }
     std::vector<XrExtensionProperties> available(extensionCount, {XR_TYPE_EXTENSION_PROPERTIES});
-    if (XR_FAILED(xrEnumerateInstanceExtensionProperties(nullptr, extensionCount, &extensionCount,
-                                                        available.data()))) {
+    enumerateResult = xrEnumerateInstanceExtensionProperties(
+        nullptr, extensionCount, &extensionCount, available.data());
+    if (XR_FAILED(enumerateResult)) {
+        LOGE("xrEnumerateInstanceExtensionProperties(list) failed: %d",
+             static_cast<int>(enumerateResult));
         return false;
     }
 
@@ -440,7 +468,7 @@ void XrApp::pollEvents() {
 
             case XR_TYPE_EVENT_DATA_INSTANCE_LOSS_PENDING:
                 LOGE("OpenXR instance loss pending; exiting");
-                app_->destroyRequested = 1;
+                exitRequested_ = true;
                 break;
 
             case XR_TYPE_EVENT_DATA_INTERACTION_PROFILE_CHANGED:
@@ -454,6 +482,7 @@ void XrApp::pollEvents() {
             case XR_TYPE_EVENT_DATA_SPACE_QUERY_RESULTS_AVAILABLE_FB:
             case XR_TYPE_EVENT_DATA_SPACE_SET_STATUS_COMPLETE_FB:
                 if (roomMesh_.handleEvent(event, referenceSpace_, lastDisplayTime_)) {
+                    sceneMeshDirty_ = true;
                     LOGI("Room mesh updated: %s", roomMesh_.status());
                 }
                 break;
@@ -478,7 +507,7 @@ void XrApp::handleSessionStateChanged(const XrEventDataSessionStateChanged& stat
             const XrResult result = xrBeginSession(session_, &beginInfo);
             if (XR_FAILED(result)) {
                 LOGE("xrBeginSession failed: %d", static_cast<int>(result));
-                app_->destroyRequested = 1;
+                exitRequested_ = true;
                 break;
             }
             sessionRunning_ = true;
@@ -497,7 +526,7 @@ void XrApp::handleSessionStateChanged(const XrEventDataSessionStateChanged& stat
 
         case XR_SESSION_STATE_EXITING:
         case XR_SESSION_STATE_LOSS_PENDING:
-            app_->destroyRequested = 1;
+            exitRequested_ = true;
             break;
 
         default:
@@ -526,7 +555,9 @@ void XrApp::updateSceneMesh(XrTime displayTime) {
              permissionRetriesLeft_);
     }
 
-    if (!usingFallback_ || !sceneMeshDirty_) {
+    // The fallback may already have been uploaded while the query was pending.
+    // A successful asynchronous room event marks the mesh dirty again.
+    if (!sceneMeshDirty_) {
         return;
     }
 
@@ -546,9 +577,9 @@ void XrApp::updateSceneMesh(XrTime displayTime) {
 }
 
 void XrApp::renderFrame() {
-    // Double guard: even if the loop asks for a frame, skip it when the headset
-    // is not presenting this app. xrWaitFrame would block in that case.
-    if (!shouldRender()) {
+    // Wait/begin/end frames in every running session state. Skip actual
+    // drawing when the runtime returns shouldRender == XR_FALSE.
+    if (!shouldRunFrameLoop()) {
         return;
     }
 
@@ -607,6 +638,7 @@ void XrApp::renderFrame() {
             const float timeSeconds =
                 static_cast<float>(frameState.predictedDisplayTime) * 1e-9f;
 
+            uint32_t completedEyes = 0;
             for (uint32_t eye = 0; eye < viewCount_; ++eye) {
                 Swapchain& swapchain = eyes_[eye];
                 if (swapchain.handle == XR_NULL_HANDLE || swapchain.textures.empty()) {
@@ -637,7 +669,10 @@ void XrApp::renderFrame() {
                                   swapchain.height, sceneMesh_, viewProjection.m, timeSeconds);
 
                 XrSwapchainImageReleaseInfo releaseInfo{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
-                xrReleaseSwapchainImage(swapchain.handle, &releaseInfo);
+                if (XR_FAILED(xrReleaseSwapchainImage(swapchain.handle, &releaseInfo))) {
+                    continue;
+                }
+                ++completedEyes;
 
                 XrCompositionLayerProjectionView& projectionView = projectionViews[eye];
                 projectionView = XrCompositionLayerProjectionView{
@@ -655,7 +690,7 @@ void XrApp::renderFrame() {
             projectionLayer.space = referenceSpace_;
             projectionLayer.viewCount = viewCount_;
             projectionLayer.views = projectionViews.data();
-            submitted = true;
+            submitted = completedEyes == viewCount_;
         }
     }
 
@@ -664,7 +699,13 @@ void XrApp::renderFrame() {
     endInfo.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
     endInfo.layerCount = submitted ? 1 : 0;
     endInfo.layers = submitted ? layers : nullptr;
-    xrEndFrame(session_, &endInfo);
+    const XrResult endResult = xrEndFrame(session_, &endInfo);
+    if (XR_FAILED(endResult)) {
+        LOGE("xrEndFrame failed: %d", static_cast<int>(endResult));
+    } else if (submitted && !hasSubmittedFrame_) {
+        hasSubmittedFrame_ = true;
+        LOGI("First stereo frame submitted successfully");
+    }
 
     // A single slow frame is normal. A frame that takes seconds means the
     // compositor is not answering, and the log should say so.

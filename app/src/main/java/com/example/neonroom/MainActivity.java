@@ -17,6 +17,7 @@ import android.widget.TextView;
 import java.io.BufferedReader;
 import java.io.File;
 import java.io.FileInputStream;
+import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
@@ -40,6 +41,9 @@ public class MainActivity extends Activity {
     private static final String LOG_FILE = "neon.log";
 
     private TextView logView;
+    private Button startButton;
+    private boolean permissionRequestPending;
+    private boolean launchInProgress;
     private LogServer logServer;
 
     @Override
@@ -67,6 +71,8 @@ public class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        launchInProgress = false;
+        updateStartButton();
         refreshLog();
     }
 
@@ -89,11 +95,7 @@ public class MainActivity extends Activity {
 
     /** Log file that the native code also writes to. Never null. */
     private File logFile() {
-        File directory = getExternalFilesDir(null);
-        if (directory == null) {
-            directory = getFilesDir();
-        }
-        return new File(directory, LOG_FILE);
+        return new File(getFilesDir(), LOG_FILE);
     }
 
     private void buildUi() {
@@ -116,15 +118,15 @@ public class MainActivity extends Activity {
         final ScrollView scroll = new ScrollView(this);
         scroll.addView(logView);
 
-        final Button start = new Button(this);
-        start.setText("Start VR");
-        start.setOnClickListener(v -> startNativeActivity());
+        startButton = new Button(this);
+        startButton.setText("Start VR");
+        startButton.setOnClickListener(v -> startNativeActivity());
 
         final LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
         root.setPadding(28, 28, 28, 28);
         root.addView(title);
-        root.addView(start);
+        root.addView(startButton);
         root.addView(hint);
         root.addView(
                 scroll,
@@ -158,8 +160,8 @@ public class MainActivity extends Activity {
         final File file = logFile();
         if (!file.exists()) {
             return "No log from a previous run yet.\n\n"
-                    + "Press Start VR. If VR does not start, the app closes itself after 20 "
-                    + "seconds and this screen shows what happened.";
+                    + "Press Start VR after the spatial data permission dialog. "
+                    + "If startup fails, this screen shows the last completed step.";
         }
 
         final StringBuilder text = new StringBuilder();
@@ -186,8 +188,12 @@ public class MainActivity extends Activity {
                 return;
             }
             Log.i(TAG, "Asking for " + PERMISSION_USE_SCENE);
+            permissionRequestPending = true;
+            updateStartButton();
             requestPermissions(new String[] {PERMISSION_USE_SCENE}, REQUEST_CODE_USE_SCENE);
         } catch (RuntimeException exception) {
+            permissionRequestPending = false;
+            updateStartButton();
             Log.w(TAG, "Permission check failed: " + exception);
         }
     }
@@ -201,11 +207,54 @@ public class MainActivity extends Activity {
         }
         final boolean granted =
                 grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED;
+        permissionRequestPending = false;
+        updateStartButton();
         Log.i(TAG, "Spatial data permission granted: " + granted);
     }
 
+    private void updateStartButton() {
+        if (startButton != null) {
+            startButton.setEnabled(!permissionRequestPending && !launchInProgress);
+        }
+    }
+
     private void startNativeActivity() {
-        // No finish(): when VR ends, this screen returns and shows the new log.
-        startActivity(new Intent(getApplicationContext(), MainNativeActivity.class));
+        if (permissionRequestPending || launchInProgress) {
+            return;
+        }
+        launchInProgress = true;
+        updateStartButton();
+
+        // Leave a Java-side marker even if android_main never runs. The native
+        // logger replaces it when the XR activity successfully enters C++.
+        final boolean sceneGranted =
+                checkSelfPermission(PERMISSION_USE_SCENE) == PackageManager.PERMISSION_GRANTED;
+        final String marker = "Neon Room " + versionName()
+                + ": launching native VR activity\nSpatial permission granted: "
+                + sceneGranted + "\n";
+        try (FileOutputStream output = new FileOutputStream(logFile(), false)) {
+            output.write(marker.getBytes(StandardCharsets.UTF_8));
+        } catch (IOException exception) {
+            Log.w(TAG, "Could not write startup marker: " + exception);
+        }
+        Log.i(TAG, marker);
+        refreshLog();
+
+        // Keep the launcher in the back stack so a controlled VR failure
+        // returns to the latest log. Permission denial still permits fallback VR.
+        try {
+            startActivity(new Intent(this, MainNativeActivity.class));
+        } catch (RuntimeException exception) {
+            launchInProgress = false;
+            updateStartButton();
+            Log.e(TAG, "Could not launch native activity: " + exception);
+            try (FileOutputStream output = new FileOutputStream(logFile(), true)) {
+                output.write(("Launch failed: " + exception + "\n")
+                        .getBytes(StandardCharsets.UTF_8));
+            } catch (IOException ignored) {
+                // Logcat still has the exception.
+            }
+            refreshLog();
+        }
     }
 }

@@ -42,9 +42,10 @@ public:
 
     bool isRunning() const { return sessionRunning_; }
 
-    // True only while the headset actually shows this app. Frames are skipped
-    // otherwise, so the main thread never waits on a stalled session.
-    bool shouldRender() const;
+    // Frame synchronization must start as soon as xrBeginSession succeeds.
+    bool shouldRunFrameLoop() const;
+    bool hasSubmittedFrame() const { return hasSubmittedFrame_; }
+    bool exitRequested() const { return exitRequested_; }
 
     // Short text for the session state, used in log lines.
     const char* status() const;
@@ -57,6 +58,7 @@ private:
         std::vector<GLuint> textures;
     };
 
+    bool initializeLoader();
     bool createInstance();
     bool createSystem();
     bool createSession();
@@ -77,6 +79,8 @@ private:
     XrTime lastDisplayTime_ = 0;
 
     bool sessionRunning_ = false;
+    bool hasSubmittedFrame_ = false;
+    bool exitRequested_ = false;
     bool roomQueryRequested_ = false;
     int permissionRetriesLeft_ = 3;
     XrTime nextPermissionRetryTime_ = 0;
