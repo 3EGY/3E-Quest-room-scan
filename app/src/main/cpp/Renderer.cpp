@@ -24,6 +24,7 @@ void main() {
     vColor = aColor;
     vPosition = aPosition;
     gl_Position = uViewProjection * vec4(aPosition, 1.0);
+    gl_PointSize = 3.0;
 }
 )";
 
@@ -317,6 +318,31 @@ void Renderer::uploadMesh(const RoomMeshData& mesh, GpuMesh& target) {
          target.triangleIndexCount / 3, target.lineIndexCount / 2);
 }
 
+void Renderer::uploadPointCloud(const std::vector<float>& vertices, GpuMesh& target) {
+    if (vertices.empty()) {
+        target.pointCount = 0;
+        return;
+    }
+    if (!target.vao) {
+        glGenVertexArrays(1, &target.vao);
+        glGenBuffers(1, &target.vertexBuffer);
+        glBindVertexArray(target.vao);
+        glBindBuffer(GL_ARRAY_BUFFER, target.vertexBuffer);
+        const GLsizei stride = 6 * sizeof(float);
+        glEnableVertexAttribArray(0);
+        glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, stride, nullptr);
+        glEnableVertexAttribArray(1);
+        glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, stride,
+                              reinterpret_cast<const void*>(3 * sizeof(float)));
+        glBindVertexArray(0);
+    }
+    glBindBuffer(GL_ARRAY_BUFFER, target.vertexBuffer);
+    glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(vertices.size()*sizeof(float)),
+                 vertices.data(), GL_DYNAMIC_DRAW);
+    glBindBuffer(GL_ARRAY_BUFFER, 0);
+    target.pointCount = static_cast<GLsizei>(vertices.size()/6);
+}
+
 void Renderer::destroyMesh(GpuMesh& target) {
     if (target.vao != 0) {
         glDeleteVertexArrays(1, &target.vao);
@@ -377,6 +403,18 @@ void Renderer::drawEye(GLuint colorTexture, int32_t width, int32_t height, const
     // swapchain. The OpenXR compositor then places it above real-world imagery.
     glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA,
                         GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+
+    if (mesh.pointCount > 0) {
+        glUniform1f(shadeLocation_, 0.0f);
+        glUniform1f(pulseLocation_, 1.0f);
+        glUniform1f(alphaLocation_, 0.95f);
+        glDrawArrays(GL_POINTS, 0, mesh.pointCount);
+        glDisable(GL_BLEND);
+        glBindVertexArray(0);
+        glUseProgram(0);
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        return;
+    }
 
     const bool filled = (mode == MeshDisplayMode::Solid || mode == MeshDisplayMode::Both);
     const bool lines = (mode == MeshDisplayMode::Wireframe || mode == MeshDisplayMode::Both ||

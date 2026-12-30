@@ -84,6 +84,7 @@ bool XrApp::initialize(android_app* app) {
     }
 
     sceneCapture_.initialize(instance_, session_, sceneCaptureExtension_);
+    liveScanner_.initialize(instance_, systemId_, session_, depthExtension_);
 
     // Input is optional: the scene still renders without controllers.
     if (!player_.initialize(instance_, session_, referenceSpace_)) {
@@ -99,6 +100,7 @@ void XrApp::shutdown() {
     // Order matters: destroy GL objects while the context is current, then the
     // session objects, then the instance, then the EGL context.
     if (session_ != XR_NULL_HANDLE) {
+        liveScanner_.shutdown();
         sceneCapture_.shutdown();
         passthrough_.shutdown();
         roomMesh_.shutdown();
@@ -110,6 +112,7 @@ void XrApp::shutdown() {
         sessionRunning_ = false;
 
         renderer_.destroyMesh(sceneMesh_);
+        renderer_.destroyMesh(livePoints_);
         destroySwapchains();
 
         if (referenceSpace_ != XR_NULL_HANDLE) {
@@ -224,6 +227,7 @@ bool XrApp::createInstance() {
     const OptionalExtension optionalExtensions[] = {
         {XR_FB_PASSTHROUGH_EXTENSION_NAME, &passthroughExtension_},
         {XR_FB_SCENE_CAPTURE_EXTENSION_NAME, &sceneCaptureExtension_},
+        {XR_META_ENVIRONMENT_DEPTH_EXTENSION_NAME, &depthExtension_},
         {XR_FB_SPATIAL_ENTITY_EXTENSION_NAME, &spatialEntityExtension_},
         {XR_FB_SPATIAL_ENTITY_QUERY_EXTENSION_NAME, &sceneQueryExtension_},
         {XR_META_SPATIAL_ENTITY_DISCOVERY_EXTENSION_NAME, &sceneDiscoveryExtension_},
@@ -263,6 +267,20 @@ bool XrApp::createInstance() {
     createInfo.enabledExtensionNames = enabledExtensionPointers_.data();
 
     XrResult result = xrCreateInstance(&createInfo, &instance_);
+    if (XR_FAILED(result) && depthExtension_) {
+        LOGW("xrCreateInstance with live depth failed: %d; retry V0.13 extensions", (int)result);
+        depthExtension_ = false;
+        instance_ = XR_NULL_HANDLE;
+        enabledExtensionNames_.erase(
+            std::remove(enabledExtensionNames_.begin(), enabledExtensionNames_.end(),
+                        XR_META_ENVIRONMENT_DEPTH_EXTENSION_NAME), enabledExtensionNames_.end());
+        enabledExtensionPointers_.clear();
+        for (const auto& name : enabledExtensionNames_)
+            enabledExtensionPointers_.push_back(name.c_str());
+        createInfo.enabledExtensionCount = static_cast<uint32_t>(enabledExtensionPointers_.size());
+        createInfo.enabledExtensionNames = enabledExtensionPointers_.data();
+        result = xrCreateInstance(&createInfo, &instance_);
+    }
     if (XR_FAILED(result) && sceneCaptureExtension_) {
         LOGW("xrCreateInstance with scene capture failed: %d; retry V0.12 extensions", (int)result);
         sceneCaptureExtension_ = false;
@@ -374,9 +392,11 @@ bool XrApp::createReferenceSpace() {
             LOGE("xrCreateReferenceSpace failed: %d", static_cast<int>(result));
             return false;
         }
+        referenceSpaceType_ = XR_REFERENCE_SPACE_TYPE_LOCAL;
         LOGI("Using LOCAL reference space");
         return true;
     }
+    referenceSpaceType_ = XR_REFERENCE_SPACE_TYPE_STAGE;
     LOGI("Using STAGE reference space");
     return true;
 }
@@ -518,9 +538,13 @@ void XrApp::pollEvents() {
                 LOGI("Interaction profile changed");
                 break;
 
-            case XR_TYPE_EVENT_DATA_REFERENCE_SPACE_CHANGE_PENDING:
+            case XR_TYPE_EVENT_DATA_REFERENCE_SPACE_CHANGE_PENDING: {
                 LOGI("Reference space change pending (recentring)");
+                const auto& change = *reinterpret_cast<const XrEventDataReferenceSpaceChangePending*>(&event);
+                if (change.session == session_ && change.referenceSpaceType == referenceSpaceType_)
+                    scanSpaceChanges_.push_back(change);
                 break;
+            }
 
             case XR_TYPE_EVENT_DATA_SCENE_CAPTURE_COMPLETE_FB: {
                 const auto& completed = *reinterpret_cast<const XrEventDataSceneCaptureCompleteFB*>(&event);
@@ -567,6 +591,13 @@ void XrApp::pollEvents() {
 
 void XrApp::handleSessionStateChanged(const XrEventDataSessionStateChanged& stateChanged) {
     sessionState_ = stateChanged.state;
+    if (sessionState_ != XR_SESSION_STATE_FOCUSED) {
+        liveScanner_.stop();
+        // Require release before accepting a new trigger after regaining focus.
+        rightTriggerLatched_ = true;
+        leftClearLatched_ = true;
+        leftTriggerSince_ = 0;
+    }
     LOGI("Session state: %s", status());
 
     switch (stateChanged.state) {
@@ -655,10 +686,14 @@ void XrApp::updateSceneCapture(XrTime displayTime) {
     // B deliberately launches the OS scan UI. Y is an explicit recovery and
     // refresh command if a system scan was performed elsewhere or no event arrived.
     if (player_.scanPressed()) {
+        liveScanner_.stop();
+        showLiveScan_ = false;
         // Launch only after xrEndFrame; opening system UI in the middle of a
         // begun frame could interrupt its eye-image submission.
         captureLaunchRequested_ = true;
     } else if (player_.reloadPressed()) {
+        liveScanner_.stop();
+        showLiveScan_ = false;
         captureLaunchRequested_ = false;
         sceneCapture_.abandonPending();
         refreshRequested_ = true;
@@ -666,6 +701,87 @@ void XrApp::updateSceneCapture(XrTime displayTime) {
         LOGI("Y pressed: reloading saved room");
         if (meshDisplayMode_ == MeshDisplayMode::Hidden)
             meshDisplayMode_ = MeshDisplayMode::Wireframe;
+    }
+}
+
+void XrApp::applyScanSpaceChanges(XrTime displayTime) {
+    // Process only after the reference-space change actually takes effect.
+    for (auto it = scanSpaceChanges_.begin(); it != scanSpaceChanges_.end();) {
+        if (displayTime < it->changeTime) { ++it; continue; }
+        if (liveScanner_.cloud().size() > 0 && liveTrackingValid_) {
+            if (it->poseValid) {
+                liveScanner_.rebase(it->poseInPreviousSpace);
+                renderer_.uploadPointCloud(liveScanner_.cloud().vertices(), livePoints_);
+                LOGI("LIVE SCAN re-aligned to changed reference space");
+            } else {
+                liveScanner_.stop();
+                liveTrackingValid_ = false;
+                LOGW("LIVE SCAN tracking origin changed without a known transform; clear points before restarting");
+            }
+        }
+        it = scanSpaceChanges_.erase(it);
+    }
+}
+
+void XrApp::updateLiveScan(XrTime displayTime) {
+    applyScanSpaceChanges(displayTime);
+    if (sessionState_ != XR_SESSION_STATE_FOCUSED || !hasSubmittedFrame_) return;
+
+    // The right index trigger starts/pauses/resumes the independent recording.
+    // Leave the normal real-room capture button bindings unchanged.
+    const float right = player_.right().trigger;
+    if (right < 0.35f) rightTriggerLatched_ = false;
+    if (right > 0.75f && !rightTriggerLatched_) {
+        rightTriggerLatched_ = true;
+        if (liveScanner_.active()) {
+            liveScanner_.stop();
+        } else if (sceneCapture_.pending() || captureLaunchRequested_) {
+            LOGW("Finish the system capture first, then use the live scan trigger");
+        } else if (!liveScanner_.available()) {
+            LOGW("LIVE SCAN unavailable on this runtime");
+        } else if (!liveTrackingValid_ || liveScanner_.full()) {
+            showLiveScan_ = true;
+            LOGW("LIVE SCAN cannot append; hold the left trigger to clear");
+        } else {
+            // Keep the real world visible while the user walks and captures.
+            if (!passthrough_.active() && passthrough_.available()) {
+                wantPassthrough_ = true;
+                if (!passthrough_.setEnabled(true)) wantPassthrough_ = false;
+            }
+            if (passthrough_.active() && liveScanner_.start()) {
+                showLiveScan_ = true;
+                LOGI("LIVE SCAN selected: right trigger pauses/resumes, hold left trigger 2 sec to clear");
+            } else {
+                LOGW("LIVE SCAN start failed; keeping current viewer");
+            }
+        }
+    }
+
+    // Clear only after a deliberate two-second hold, not an accidental tap.
+    if (showLiveScan_) {
+        const float left = player_.left().trigger;
+        if (left < 0.35f) {
+            leftTriggerSince_ = 0;
+            leftClearLatched_ = false;
+        } else if (left > 0.75f && !leftClearLatched_) {
+            if (leftTriggerSince_ == 0) leftTriggerSince_ = displayTime;
+            if (displayTime - leftTriggerSince_ >= 2000000000LL) {
+                leftClearLatched_ = true;
+                liveScanner_.clear();
+                liveTrackingValid_ = true;
+                renderer_.uploadPointCloud(liveScanner_.cloud().vertices(), livePoints_);
+                LOGI("LIVE SCAN cleared by user");
+            }
+        } else if (!leftClearLatched_) {
+            leftTriggerSince_ = 0;
+        }
+    }
+    if ((!passthrough_.active() || liveScanner_.full()) && liveScanner_.active())
+        liveScanner_.stop();
+
+    if (showLiveScan_ && liveTrackingValid_ && liveScanner_.active() &&
+        liveScanner_.sample(referenceSpace_, displayTime)) {
+        renderer_.uploadPointCloud(liveScanner_.cloud().vertices(), livePoints_);
     }
 }
 
@@ -764,7 +880,10 @@ void XrApp::renderFrame() {
             player_.sync(frameState.predictedDisplayTime);
             updateDisplayMode();
             updateSceneCapture(frameState.predictedDisplayTime);
-            updateSceneMesh(frameState.predictedDisplayTime);
+            // B/Y have precedence over simultaneous analog trigger input.
+            if (!player_.scanPressed() && !player_.reloadPressed())
+                updateLiveScan(frameState.predictedDisplayTime);
+            if (!showLiveScan_) updateSceneMesh(frameState.predictedDisplayTime);
 
             const float timeSeconds =
                 static_cast<float>(frameState.predictedDisplayTime) * 1e-9f;
@@ -797,11 +916,13 @@ void XrApp::renderFrame() {
                 const Mat4 viewProjection = Mat4Multiply(projection, view);
 
                 // While loading, MR shows only the real room, never a fake grid/cube.
-                const MeshDisplayMode visibleMode = passthrough_.active() &&
-                    (usingFallback_ || sceneCapture_.pending() || refreshRequested_)
-                    ? MeshDisplayMode::Hidden : meshDisplayMode_;
+                const MeshDisplayMode visibleMode = showLiveScan_
+                    ? (liveTrackingValid_ ? MeshDisplayMode::Wireframe : MeshDisplayMode::Hidden)
+                    : (passthrough_.active() && (usingFallback_ || sceneCapture_.pending() || refreshRequested_)
+                        ? MeshDisplayMode::Hidden : meshDisplayMode_);
+                const GpuMesh& visibleMesh = showLiveScan_ ? livePoints_ : sceneMesh_;
                 renderer_.drawEye(swapchain.textures[imageIndex], swapchain.width,
-                                  swapchain.height, sceneMesh_, viewProjection.m, timeSeconds,
+                                  swapchain.height, visibleMesh, viewProjection.m, timeSeconds,
                                   visibleMode, passthrough_.active());
 
                 XrSwapchainImageReleaseInfo releaseInfo{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
@@ -851,6 +972,7 @@ void XrApp::renderFrame() {
     if (XR_FAILED(endResult)) {
         LOGE("xrEndFrame failed: %d", static_cast<int>(endResult));
         if (passthrough_.active()) {
+            liveScanner_.stop();
             LOGW("Compositing with passthrough failed; reverting to VR");
             passthrough_.setEnabled(false);
             wantPassthrough_ = false;

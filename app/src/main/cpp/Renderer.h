@@ -24,6 +24,7 @@ struct GpuMesh {
     GLuint lineIndexBuffer = 0;
     GLsizei triangleIndexCount = 0;
     GLsizei lineIndexCount = 0;
+    GLsizei pointCount = 0;
 
     bool valid() const { return vao != 0; }
 };
@@ -50,6 +51,7 @@ public:
     // Builds GPU buffers for the mesh. Any previous content is replaced.
     void uploadMesh(const RoomMeshData& mesh, GpuMesh& target);
     void destroyMesh(GpuMesh& target);
+    void uploadPointCloud(const std::vector<float>& vertices, GpuMesh& target);
 
     // Draws the scene into one swapchain image (colour texture).
     void drawEye(GLuint colorTexture, int32_t width, int32_t height, const GpuMesh& mesh,

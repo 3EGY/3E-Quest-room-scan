@@ -107,9 +107,10 @@ public class MainActivity extends Activity {
         final TextView hint = new TextView(this);
         hint.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
         hint.setTextColor(Color.LTGRAY);
-        hint.setText("A: MR / VR    X: Mesh display    B: Scan Room    Y: Reload Room\n"
-                + "B opens Meta Space Setup. Save the scan and return; the mesh reloads automatically.\n"
-                + "Y reloads if you scanned in Settings or the scan did not refresh. Log: http://127.0.0.1:8321");
+        hint.setText("LIVE SCAN: Right index trigger = start / pause / resume. Hold left index trigger 2 sec = clear points.\n"
+                + "Point-cloud prototype: look around slowly in MR, move between nearby areas without closing the app.\n"
+                + "A: MR / VR. X: saved mesh display. B: Meta Space Setup. Y: return to / reload saved room.\n"
+                + "Live scan is temporary; not a finished mesh or file export. Log: http://127.0.0.1:8321");
 
         logView = new TextView(this);
         logView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);

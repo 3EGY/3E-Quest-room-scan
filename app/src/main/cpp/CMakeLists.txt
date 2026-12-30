@@ -45,6 +45,7 @@ add_library(neon_room SHARED
     Player.cpp
     Passthrough.cpp
     SceneCapture.cpp
+    LiveDepthScanner.cpp
     RoomMeshLoader.cpp
     Renderer.cpp
     AndroidPermissions.cpp

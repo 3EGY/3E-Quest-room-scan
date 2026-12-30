@@ -21,6 +21,7 @@
 #include "Player.h"
 #include "Passthrough.h"
 #include "SceneCapture.h"
+#include "LiveDepthScanner.h"
 #include "Renderer.h"
 #include "RoomMeshLoader.h"
 
@@ -72,6 +73,8 @@ private:
     void updateSceneMesh(XrTime displayTime);
     void updateDisplayMode();
     void updateSceneCapture(XrTime displayTime);
+    void updateLiveScan(XrTime displayTime);
+    void applyScanSpaceChanges(XrTime displayTime);
 
     android_app* app_ = nullptr;
 
@@ -79,6 +82,7 @@ private:
     XrSystemId systemId_ = XR_NULL_SYSTEM_ID;
     XrSession session_ = XR_NULL_HANDLE;
     XrSpace referenceSpace_ = XR_NULL_HANDLE;
+    XrReferenceSpaceType referenceSpaceType_ = XR_REFERENCE_SPACE_TYPE_STAGE;
     XrSessionState sessionState_ = XR_SESSION_STATE_UNKNOWN;
     XrTime lastDisplayTime_ = 0;
 
@@ -101,6 +105,13 @@ private:
     bool roomMeshExtension_ = false;
     bool passthroughExtension_ = false;
     bool sceneCaptureExtension_ = false;
+    bool depthExtension_ = false;
+    bool showLiveScan_ = false;
+    bool rightTriggerLatched_ = false;
+    bool leftClearLatched_ = false;
+    bool liveTrackingValid_ = true;
+    XrTime leftTriggerSince_ = 0;
+    std::vector<XrEventDataReferenceSpaceChangePending> scanSpaceChanges_;
     bool captureLaunchRequested_ = false;
     bool refreshRequested_ = false;
     XrTime refreshAfter_ = 0;
@@ -116,8 +127,10 @@ private:
     Renderer renderer_;
     Passthrough passthrough_;
     SceneCapture sceneCapture_;
+    LiveDepthScanner liveScanner_;
     RoomMeshLoader roomMesh_;
     Player player_;
     GpuMesh sceneMesh_;
+    GpuMesh livePoints_;
 };
 
