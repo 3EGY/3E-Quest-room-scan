@@ -1,5 +1,6 @@
 #include "RoomMeshLoader.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -159,7 +160,7 @@ RoomMeshLoader::~RoomMeshLoader() {
 }
 
 bool RoomMeshLoader::initialize(XrInstance instance, XrSession session, bool roomMeshSupported,
-                                bool triangleMeshSupported, bool querySupported) {
+                                bool triangleMeshSupported, bool querySupported, bool discoverySupported) {
     instance_ = instance;
     session_ = session;
 
@@ -183,6 +184,19 @@ bool RoomMeshLoader::initialize(XrInstance instance, XrSession session, bool roo
                           load("xrRetrieveSpaceQueryResultsFB",
                                reinterpret_cast<PFN_xrVoidFunction*>(&retrieveSpaceQueryResults_));
 
+    const bool hasDiscovery = discoverySupported &&
+        load("xrDiscoverSpacesMETA", reinterpret_cast<PFN_xrVoidFunction*>(&discoverSpaces_)) &&
+        load("xrRetrieveSpaceDiscoveryResultsMETA",
+             reinterpret_cast<PFN_xrVoidFunction*>(&retrieveDiscoveryResults_));
+    if (!hasDiscovery) {
+        discoverSpaces_ = nullptr;
+        retrieveDiscoveryResults_ = nullptr;
+    }
+    if (!hasQuery) {
+        querySpaces_ = nullptr;
+        retrieveSpaceQueryResults_ = nullptr;
+    }
+
     const bool hasComponents =
         load("xrGetSpaceComponentStatusFB",
              reinterpret_cast<PFN_xrVoidFunction*>(&getSpaceComponentStatus_));
@@ -204,26 +218,43 @@ bool RoomMeshLoader::initialize(XrInstance instance, XrSession session, bool roo
     // XR_FB_scene: only used to log the room layout (floor / ceiling / walls).
     load("xrGetSpaceRoomLayoutFB", reinterpret_cast<PFN_xrVoidFunction*>(&getSpaceRoomLayout_));
 
-    if (!hasQuery || !hasComponents || (!hasRoomMesh && !hasTriangleMesh)) {
+    if (!hasRoomMesh) {
+        getSpaceRoomMesh_ = nullptr;
+        getSpaceRoomMeshFaceIndices_ = nullptr;
+    }
+    ready_ = hasComponents && ((hasDiscovery && hasTriangleMesh) ||
+                               (hasQuery && (hasRoomMesh || hasTriangleMesh)));
+    if (!ready_) {
         status_ = "scene extensions not supported (fallback scene)";
         LOGW("Room mesh extensions unavailable; using the fallback scene.");
         return false;
     }
 
     status_ = "searching for a room scan...";
-    LOGI("Room mesh loader ready (room mesh: %s, triangle mesh: %s)",
-         hasRoomMesh ? "yes" : "no", hasTriangleMesh ? "yes" : "no");
+    LOGI("Room mesh loader ready (room mesh: %s, triangle mesh: %s, discovery: %s, legacy query: %s)",
+         hasRoomMesh ? "yes" : "no", hasTriangleMesh ? "yes" : "no",
+         hasDiscovery ? "yes" : "no", hasQuery ? "yes" : "no");
     return true;
 }
 
-void RoomMeshLoader::shutdown() {
-    for (XrSpace space : pendingSpaces_) {
-        if (space != XR_NULL_HANDLE) {
-            xrDestroySpace(space);
-        }
+void RoomMeshLoader::clearPending() {
+    for (const auto& candidate : pendingSpaces_) {
+        xrDestroySpace(candidate.space);
     }
     pendingSpaces_.clear();
+}
 
+void RoomMeshLoader::shutdown() {
+    clearPending();
+    queries_.clear();
+    activeQuery_ = -1;
+    nextRoute_ = 0;
+    ready_ = false;
+    exhaustedLogged_ = false;
+    hasRoomMesh_ = false;
+    mesh_.clear();
+    discoverSpaces_ = nullptr;
+    retrieveDiscoveryResults_ = nullptr;
     querySpaces_ = nullptr;
     retrieveSpaceQueryResults_ = nullptr;
     getSpaceComponentStatus_ = nullptr;
@@ -237,179 +268,251 @@ void RoomMeshLoader::shutdown() {
     session_ = XR_NULL_HANDLE;
 }
 
-void RoomMeshLoader::prepareRetry() {
-    if (!permissionDenied_) {
-        return;
-    }
-    permissionDenied_ = false;
-    queryStarted_ = false;
-    status_ = "retrying the room query after the permission dialog";
+namespace {
+constexpr XrDuration kSecond = 1000000000LL;
+constexpr XrDuration kQueryTimeout = 8 * kSecond;
+constexpr XrDuration kQueryWatchdog = 12 * kSecond;
+constexpr XrDuration kComponentTimeout = 5 * kSecond;
+constexpr XrDuration kAnchorTimeout = 8 * kSecond;
+constexpr XrDuration kPollInterval = kSecond / 4;
+constexpr size_t kMaxPendingSpaces = 16;
 }
 
-void RoomMeshLoader::requestRoomMesh(XrSpace referenceSpace, XrTime displayTime) {
-    if (queryStarted_ || querySpaces_ == nullptr || session_ == XR_NULL_HANDLE) {
-        return;
-    }
-    // Already asked, or the headset refused once (for example because the
-    // spatial data permission is missing). Never retry in a loop: the fallback
-    // scene keeps rendering instead.
-    if (queryStarted_) {
-        return;
-    }
-    queryStarted_ = true;
-
-    // Ask the runtime for the room entity. The room mesh component carries the
-    // walls, floor, ceiling and furniture of the scanned room.
-    const XrSpaceComponentTypeFB componentType = (getSpaceRoomMesh_ != nullptr)
-                                                    ? XR_SPACE_COMPONENT_TYPE_ROOM_MESH_META
-                                                    : XR_SPACE_COMPONENT_TYPE_TRIANGLE_MESH_META;
-
-    XrSpaceStorageLocationFilterInfoFB storageFilter{
-        XR_TYPE_SPACE_STORAGE_LOCATION_FILTER_INFO_FB};
-    storageFilter.location = XR_SPACE_STORAGE_LOCATION_LOCAL_FB;
-
-    XrSpaceComponentFilterInfoFB componentFilter{XR_TYPE_SPACE_COMPONENT_FILTER_INFO_FB};
-    componentFilter.next = &storageFilter;
-    componentFilter.componentType = componentType;
-
-    XrSpaceQueryInfoFB queryInfo{XR_TYPE_SPACE_QUERY_INFO_FB};
-    queryInfo.queryAction = XR_SPACE_QUERY_ACTION_LOAD_FB;
-    queryInfo.maxResultCount = 8;
-    queryInfo.timeout = 0;
-    queryInfo.filter = reinterpret_cast<const XrSpaceFilterInfoBaseHeaderFB*>(&componentFilter);
-
-    XrAsyncRequestIdFB requestId = 0;
-    const XrResult result = querySpaces_(
-        session_, reinterpret_cast<const XrSpaceQueryInfoBaseHeaderFB*>(&queryInfo), &requestId);
-    if (XR_FAILED(result)) {
-        // queryStarted_ stays true on purpose: no retry, no repeated stall.
-        if (result == XR_ERROR_PERMISSION_INSUFFICIENT) {
-            permissionDenied_ = true;
-            status_ = "spatial data permission missing (fallback scene)";
-            LOGW("Spatial data permission missing. Accept the dialog on the headset, or run: "
-                 "adb shell pm grant com.example.neonroom com.oculus.permission.USE_SCENE");
-        } else {
-            status_ = "room query failed (fallback scene)";
+void RoomMeshLoader::startNextQuery(XrTime now) {
+    // Prefer the regular scene triangle mesh through modern discovery.
+    // Older runtimes can still answer either of the legacy queries.
+    while (nextRoute_ < 3) {
+        const unsigned route = nextRoute_++;
+        const bool discovery = route == 0;
+        const XrSpaceComponentTypeFB component = route == 2
+            ? XR_SPACE_COMPONENT_TYPE_ROOM_MESH_META
+            : XR_SPACE_COMPONENT_TYPE_TRIANGLE_MESH_META;
+        if ((route == 2 && !getSpaceRoomMesh_) ||
+            (route != 2 && !getSpaceTriangleMesh_) ||
+            (discovery && !discoverSpaces_) || (!discovery && !querySpaces_)) {
+            continue;
         }
-        LOGE("xrQuerySpacesFB failed: %d", (int)result);
+        XrAsyncRequestIdFB id = 0;
+        XrResult result;
+        if (discovery) {
+            XrSpaceFilterComponentMETA filter{XR_TYPE_SPACE_FILTER_COMPONENT_META};
+            filter.componentType = component;
+            const XrSpaceFilterBaseHeaderMETA* filters[] = {
+                reinterpret_cast<const XrSpaceFilterBaseHeaderMETA*>(&filter)};
+            XrSpaceDiscoveryInfoMETA info{XR_TYPE_SPACE_DISCOVERY_INFO_META};
+            info.filterCount = 1;
+            info.filters = filters;
+            result = discoverSpaces_(session_, &info, &id);
+        } else {
+            XrSpaceStorageLocationFilterInfoFB storage{XR_TYPE_SPACE_STORAGE_LOCATION_FILTER_INFO_FB};
+            storage.location = XR_SPACE_STORAGE_LOCATION_LOCAL_FB;
+            XrSpaceComponentFilterInfoFB filter{XR_TYPE_SPACE_COMPONENT_FILTER_INFO_FB};
+            filter.next = &storage;
+            filter.componentType = component;
+            XrSpaceQueryInfoFB info{XR_TYPE_SPACE_QUERY_INFO_FB};
+            info.queryAction = XR_SPACE_QUERY_ACTION_LOAD_FB;
+            info.maxResultCount = 16;
+            info.timeout = kQueryTimeout;
+            info.filter = reinterpret_cast<const XrSpaceFilterInfoBaseHeaderFB*>(&filter);
+            result = querySpaces_(session_,
+                reinterpret_cast<const XrSpaceQueryInfoBaseHeaderFB*>(&info), &id);
+        }
+        LOGI("Room query %s component=%d request=%llu result=%d",
+             discovery ? "discovery" : "legacy", (int)component,
+             (unsigned long long)id, (int)result);
+        if (XR_FAILED(result)) {
+            if (result == XR_ERROR_PERMISSION_INSUFFICIENT) {
+                LOGW("Spatial Data permission is missing; grant it and restart VR.");
+            }
+            continue;
+        }
+        queries_.push_back({id, component, discovery, now + kQueryWatchdog});
+        activeQuery_ = static_cast<int>(queries_.size()) - 1;
+        status_ = "waiting for scene query";
         return;
     }
-
-    LOGI("Room query started for component type %d", (int)componentType);
+    if (!exhaustedLogged_) {
+        exhaustedLogged_ = true;
+        status_ = "no usable saved room mesh";
+        LOGW("No usable saved room mesh. Complete Space Setup, grant Spatial Data, then restart VR.");
+    }
 }
 
-bool RoomMeshLoader::handleEvent(const XrEventDataBuffer& event, XrSpace referenceSpace,
-                                 XrTime displayTime) {
-    switch (event.type) {
-        case XR_TYPE_EVENT_DATA_SPACE_QUERY_RESULTS_AVAILABLE_FB: {
-            if (retrieveSpaceQueryResults_ == nullptr) {
-                return false;
-            }
-            const auto* available =
-                reinterpret_cast<const XrEventDataSpaceQueryResultsAvailableFB*>(&event);
+const RoomMeshLoader::Query* RoomMeshLoader::findQuery(XrAsyncRequestIdFB id, bool discovery) const {
+    for (const auto& query : queries_) {
+        if (query.id == id && query.discovery == discovery) return &query;
+    }
+    return nullptr;
+}
 
-            XrSpaceQueryResultsFB results{XR_TYPE_SPACE_QUERY_RESULTS_FB};
-            XrResult result = retrieveSpaceQueryResults_(session_, available->requestId, &results);
-            if (XR_FAILED(result) || results.resultCountOutput == 0) {
-                LOGW("Room query returned no results (%d)", (int)result);
-                status_ = "no room scan found (fallback scene)";
-                return false;
-            }
+void RoomMeshLoader::queueSpace(XrSpace space, XrSpaceComponentTypeFB component) {
+    if (space == XR_NULL_HANDLE) return;
+    for (const auto& candidate : pendingSpaces_) {
+        if (candidate.space == space) return;
+    }
+    if (hasRoomMesh_ || pendingSpaces_.size() >= kMaxPendingSpaces) {
+        xrDestroySpace(space);
+        return;
+    }
+    pendingSpaces_.push_back({space, component});
+}
 
-            std::vector<XrSpaceQueryResultFB> list(results.resultCountOutput);
+void RoomMeshLoader::retrieveResults(const Query& query) {
+    if (query.discovery) {
+        XrSpaceDiscoveryResultsMETA results{XR_TYPE_SPACE_DISCOVERY_RESULTS_META};
+        XrResult result = retrieveDiscoveryResults_(session_, query.id, &results);
+        LOGI("Discovery results: count=%u result=%d", results.resultCountOutput, (int)result);
+        if (XR_FAILED(result) || !results.resultCountOutput) return;
+        // Results may grow before they are retrieved. Retry sizing if necessary.
+        for (int attempt = 0; attempt < 3; ++attempt) {
+            std::vector<XrSpaceDiscoveryResultMETA> list(results.resultCountOutput);
             results.resultCapacityInput = static_cast<uint32_t>(list.size());
             results.results = list.data();
-            result = retrieveSpaceQueryResults_(session_, available->requestId, &results);
+            result = retrieveDiscoveryResults_(session_, query.id, &results);
+            if (result == XR_ERROR_SIZE_INSUFFICIENT) continue;
             if (XR_FAILED(result)) {
-                LOGE("xrRetrieveSpaceQueryResultsFB failed: %d", (int)result);
-                return false;
+                LOGW("Discovery retrieval failed: %d", (int)result);
+                return;
             }
-
-            bool changed = false;
-            for (uint32_t i = 0; i < results.resultCountOutput; ++i) {
-                XrSpace space = list[i].space;
-                if (space == XR_NULL_HANDLE) {
-                    continue;
-                }
-
-                // Prefer the room mesh (semantic faces). If the component is not
-                // active yet, switch it on and wait for the completion event.
-                bool meshRead = false;
-                if (getSpaceRoomMesh_ != nullptr) {
-                    XrSpaceComponentStatusFB status{XR_TYPE_SPACE_COMPONENT_STATUS_FB};
-                    const bool enabled =
-                        getSpaceComponentStatus_ != nullptr &&
-                        XR_SUCCEEDED(getSpaceComponentStatus_(
-                            space, XR_SPACE_COMPONENT_TYPE_ROOM_MESH_META, &status)) &&
-                        status.enabled != XR_FALSE;
-
-                    if (enabled) {
-                        meshRead = readRoomMesh(space, referenceSpace, displayTime);
-                    } else if (setSpaceComponentStatus_ != nullptr) {
-                        XrSpaceComponentStatusSetInfoFB request{
-                            XR_TYPE_SPACE_COMPONENT_STATUS_SET_INFO_FB};
-                        request.componentType = XR_SPACE_COMPONENT_TYPE_ROOM_MESH_META;
-                        request.enabled = XR_TRUE;
-                        request.timeout = 0;
-                        XrAsyncRequestIdFB requestId = 0;
-                        if (XR_SUCCEEDED(
-                                setSpaceComponentStatus_(space, &request, &requestId))) {
-                            pendingSpaces_.push_back(space);
-                            status_ = "enabling the room mesh...";
-                            continue;  // keep this space alive until it completes
-                        }
-                    }
-                }
-
-                if (!meshRead && !hasRoomMesh_ && getSpaceTriangleMesh_ != nullptr) {
-                    meshRead = readTriangleMesh(space, referenceSpace, displayTime);
-                }
-
-                if (meshRead) {
-                    hasRoomMesh_ = true;
-                    changed = true;
-                    status_ = "room mesh loaded";
-                }
-                xrDestroySpace(space);
-            }
-            return changed;
+            LOGI("Discovery retrieved %u spaces", results.resultCountOutput);
+            for (uint32_t i = 0; i < results.resultCountOutput && i < list.size(); ++i)
+                queueSpace(list[i].space, query.component);
+            return;
         }
-
-        case XR_TYPE_EVENT_DATA_SPACE_SET_STATUS_COMPLETE_FB: {
-            const auto* complete =
-                reinterpret_cast<const XrEventDataSpaceSetStatusCompleteFB*>(&event);
-            if (XR_FAILED(complete->result) || complete->space == XR_NULL_HANDLE) {
-                LOGW("Enabling a spatial component failed: %d", (int)complete->result);
-                return false;
-            }
-
-            bool changed = false;
-            if (complete->componentType == XR_SPACE_COMPONENT_TYPE_ROOM_MESH_META) {
-                changed = readRoomMesh(complete->space, referenceSpace, displayTime);
-            } else if (complete->componentType == XR_SPACE_COMPONENT_TYPE_TRIANGLE_MESH_META) {
-                changed = readTriangleMesh(complete->space, referenceSpace, displayTime);
-            } else {
-                break;
-            }
-
-            if (changed) {
-                hasRoomMesh_ = true;
-                status_ = "room mesh loaded";
-            }
-
-            for (auto it = pendingSpaces_.begin(); it != pendingSpaces_.end(); ++it) {
-                if (*it == complete->space) {
-                    xrDestroySpace(*it);
-                    pendingSpaces_.erase(it);
-                    break;
-                }
-            }
-            return changed;
+        LOGW("Discovery result size changed repeatedly");
+    } else {
+        XrSpaceQueryResultsFB results{XR_TYPE_SPACE_QUERY_RESULTS_FB};
+        XrResult result = retrieveSpaceQueryResults_(session_, query.id, &results);
+        LOGI("Legacy query results: count=%u result=%d", results.resultCountOutput, (int)result);
+        if (XR_FAILED(result) || !results.resultCountOutput) return;
+        std::vector<XrSpaceQueryResultFB> list(results.resultCountOutput);
+        results.resultCapacityInput = static_cast<uint32_t>(list.size());
+        results.results = list.data();
+        result = retrieveSpaceQueryResults_(session_, query.id, &results);
+        if (XR_FAILED(result)) {
+            LOGW("Legacy retrieval failed: %d", (int)result);
+            return;
         }
-
-        default:
-            break;
+        for (uint32_t i = 0; i < results.resultCountOutput && i < list.size(); ++i)
+            queueSpace(list[i].space, query.component);
     }
+}
+
+void RoomMeshLoader::handleEvent(const XrEventDataBuffer& event) {
+    XrAsyncRequestIdFB id = 0;
+    bool discovery = false;
+    bool complete = false;
+    XrResult result = XR_SUCCESS;
+    switch (event.type) {
+        case XR_TYPE_EVENT_DATA_SPACE_DISCOVERY_RESULTS_AVAILABLE_META:
+            // Retrieve on completion so the result set cannot grow mid-copy.
+            LOGI("Discovery results available");
+            return;
+        case XR_TYPE_EVENT_DATA_SPACE_DISCOVERY_COMPLETE_META: {
+            const auto* e = reinterpret_cast<const XrEventDataSpaceDiscoveryCompleteMETA*>(&event);
+            id = e->requestId; result = e->result; discovery = true; complete = true;
+            break;
+        }
+        case XR_TYPE_EVENT_DATA_SPACE_QUERY_RESULTS_AVAILABLE_FB: {
+            const auto* e = reinterpret_cast<const XrEventDataSpaceQueryResultsAvailableFB*>(&event);
+            id = e->requestId;
+            break;
+        }
+        case XR_TYPE_EVENT_DATA_SPACE_QUERY_COMPLETE_FB: {
+            const auto* e = reinterpret_cast<const XrEventDataSpaceQueryCompleteFB*>(&event);
+            id = e->requestId; result = e->result; complete = true;
+            break;
+        }
+        case XR_TYPE_EVENT_DATA_SPACE_SET_STATUS_COMPLETE_FB: {
+            const auto* e = reinterpret_cast<const XrEventDataSpaceSetStatusCompleteFB*>(&event);
+            LOGI("Space component status complete: type=%d enabled=%d result=%d",
+                 (int)e->componentType, (int)e->enabled, (int)e->result);
+            return;
+        }
+        default: return;
+    }
+    const Query* query = findQuery(id, discovery);
+    if (!query) return;
+    if (complete) {
+        LOGI("Room query complete: %s request=%llu result=%d",
+             discovery ? "discovery" : "legacy", (unsigned long long)id, (int)result);
+        if (discovery && XR_SUCCEEDED(result)) retrieveResults(*query);
+        if (activeQuery_ >= 0 && &queries_[activeQuery_] == query) activeQuery_ = -1;
+    } else {
+        retrieveResults(*query);
+    }
+}
+
+int RoomMeshLoader::ensureComponent(XrSpace space, XrSpaceComponentTypeFB component,
+                                    bool& requested) {
+    XrSpaceComponentStatusFB state{XR_TYPE_SPACE_COMPONENT_STATUS_FB};
+    XrResult result = getSpaceComponentStatus_(space, component, &state);
+    if (XR_FAILED(result)) {
+        LOGW("Space component %d unavailable: %d", (int)component, (int)result);
+        return -1;
+    }
+    if (state.enabled && !state.changePending) return 1;
+    if (state.changePending || requested) return 0;
+    if (!setSpaceComponentStatus_) return -1;
+    XrSpaceComponentStatusSetInfoFB request{XR_TYPE_SPACE_COMPONENT_STATUS_SET_INFO_FB};
+    request.componentType = component;
+    request.enabled = XR_TRUE;
+    request.timeout = kComponentTimeout;
+    XrAsyncRequestIdFB id = 0;
+    result = setSpaceComponentStatus_(space, &request, &id);
+    LOGI("Enable space component %d: %d", (int)component, (int)result);
+    // The call may report that another enable is already underway.
+    if (XR_FAILED(result) && result != XR_ERROR_SPACE_COMPONENT_STATUS_PENDING_FB &&
+        result != XR_ERROR_SPACE_COMPONENT_STATUS_ALREADY_SET_FB) return -1;
+    requested = true;
+    return 0;
+}
+
+bool RoomMeshLoader::tick(XrSpace referenceSpace, XrTime now) {
+    if (!ready_ || hasRoomMesh_) return false;
+    if (!pendingSpaces_.empty()) {
+        auto& candidate = pendingSpaces_.front();
+        if (candidate.deadline == 0) candidate.deadline = now + kAnchorTimeout;
+        if (now < candidate.nextPoll) return false;
+        candidate.nextPoll = now + kPollInterval;
+        bool discard = now >= candidate.deadline;
+        if (discard) LOGW("Room space timed out waiting for components or valid pose");
+        if (!discard) {
+            const int locatable = ensureComponent(candidate.space,
+                XR_SPACE_COMPONENT_TYPE_LOCATABLE_FB, candidate.locatableRequested);
+            if (locatable == 0) return false;
+            const int meshEnabled = locatable < 0 ? -1 :
+                ensureComponent(candidate.space, candidate.component, candidate.meshRequested);
+            if (meshEnabled == 0) return false;
+            if (meshEnabled > 0) {
+                XrPosef pose{};
+                if (!locateInReferenceSpace(candidate.space, referenceSpace, now, pose))
+                    return false;
+                const bool loaded = candidate.component == XR_SPACE_COMPONENT_TYPE_ROOM_MESH_META
+                    ? readRoomMesh(candidate.space, referenceSpace, now)
+                    : readTriangleMesh(candidate.space, referenceSpace, now);
+                if (loaded) {
+                    hasRoomMesh_ = true;
+                    status_ = "room mesh loaded";
+                    clearPending();
+                    return true;
+                }
+                LOGW("Room space had no usable mesh data");
+            }
+            discard = true;
+        }
+        if (discard) {
+            xrDestroySpace(candidate.space);
+            pendingSpaces_.erase(pendingSpaces_.begin());
+        }
+        return false;
+    }
+    if (activeQuery_ >= 0 && now >= queries_[activeQuery_].deadline) {
+        LOGW("Room query watchdog expired: request=%llu",
+             (unsigned long long)queries_[activeQuery_].id);
+        activeQuery_ = -1;
+    }
+    if (activeQuery_ < 0 && !exhaustedLogged_) startNextQuery(now);
     return false;
 }
 
@@ -457,7 +560,8 @@ bool RoomMeshLoader::readRoomMesh(XrSpace roomSpace, XrSpace referenceSpace,
     // transform into the vertices so the renderer only needs view/projection.
     XrPosef roomPose = XrPoseIdentity();
     if (!locateInReferenceSpace(roomSpace, referenceSpace, displayTime, roomPose)) {
-        LOGW("Could not locate the room space; using the identity pose.");
+        LOGW("Could not locate the room space; discarding untracked geometry.");
+        return false;
     }
 
     RoomMeshData data;
@@ -540,6 +644,7 @@ bool RoomMeshLoader::readTriangleMesh(XrSpace space, XrSpace referenceSpace,
     XrResult result = getSpaceTriangleMesh_(space, &getInfo, &triangleMesh);
     if (XR_FAILED(result) || triangleMesh.vertexCountOutput == 0 ||
         triangleMesh.indexCountOutput == 0) {
+        LOGW("xrGetSpaceTriangleMeshMETA returned no data: %d", (int)result);
         return false;
     }
 
@@ -552,11 +657,15 @@ bool RoomMeshLoader::readTriangleMesh(XrSpace space, XrSpace referenceSpace,
 
     result = getSpaceTriangleMesh_(space, &getInfo, &triangleMesh);
     if (XR_FAILED(result)) {
+        LOGW("xrGetSpaceTriangleMeshMETA (data) failed: %d", (int)result);
         return false;
     }
 
     XrPosef spacePose = XrPoseIdentity();
-    locateInReferenceSpace(space, referenceSpace, displayTime, spacePose);
+    if (!locateInReferenceSpace(space, referenceSpace, displayTime, spacePose)) {
+        LOGW("Could not locate triangle mesh space");
+        return false;
+    }
 
     const float colour[3] = {0.25f, 0.85f, 1.00f};
     RoomMeshData data;
@@ -645,3 +754,4 @@ bool RoomMeshLoader::locateInReferenceSpace(XrSpace space, XrSpace referenceSpac
     outPose = location.pose;
     return true;
 }
+

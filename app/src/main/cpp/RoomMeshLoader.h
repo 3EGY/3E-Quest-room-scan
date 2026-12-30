@@ -52,25 +52,19 @@ public:
     // Resolves the extension entry points. Safe to call when the extensions are
     // missing: the loader then reports "unavailable" and keeps the fallback.
     bool initialize(XrInstance instance, XrSession session,
-                    bool roomMeshSupported, bool triangleMeshSupported, bool querySupported);
+                    bool roomMeshSupported, bool triangleMeshSupported, bool querySupported,
+                    bool discoverySupported);
 
     void shutdown();
 
-    // Starts a one shot query for room mesh entities. Call once the session runs.
-    void requestRoomMesh(XrSpace referenceSpace, XrTime displayTime);
+    // Call in focused frames. Starts bounded queries, waits for a valid
+    // spatial pose, and returns true once real geometry replaces the fallback.
+    bool tick(XrSpace referenceSpace, XrTime displayTime);
 
-    // Handles scene related OpenXR events. Returns true if the mesh changed.
-    bool handleEvent(const XrEventDataBuffer& event, XrSpace referenceSpace, XrTime displayTime);
+    // Queue async results; never read mesh data inside the event pump.
+    void handleEvent(const XrEventDataBuffer& event);
 
-    // True once mesh() holds room geometry from the headset.
     bool hasRoomMesh() const { return hasRoomMesh_; }
-
-    // True when the headset refused the room query because the spatial data
-    // permission was not granted yet.
-    bool permissionFailed() const { return permissionDenied_; }
-
-    // Allows one more query after the user answered the permission dialog.
-    void prepareRetry();
 
     // Short human readable state, used for logging.
     const char* status() const { return status_; }
@@ -78,6 +72,28 @@ public:
     const RoomMeshData& mesh() const { return mesh_; }
 
 private:
+    struct Query {
+        XrAsyncRequestIdFB id;
+        XrSpaceComponentTypeFB component;
+        bool discovery;
+        XrTime deadline;
+    };
+    struct PendingSpace {
+        XrSpace space;
+        XrSpaceComponentTypeFB component;
+        XrTime deadline = 0;
+        XrTime nextPoll = 0;
+        bool locatableRequested = false;
+        bool meshRequested = false;
+    };
+    void startNextQuery(XrTime now);
+    void queueSpace(XrSpace space, XrSpaceComponentTypeFB component);
+    void retrieveResults(const Query& query);
+    const Query* findQuery(XrAsyncRequestIdFB id, bool discovery) const;
+    // 1 = enabled, 0 = waiting, -1 = unavailable.
+    int ensureComponent(XrSpace space, XrSpaceComponentTypeFB component, bool& requested);
+    void clearPending();
+
     bool readRoomMesh(XrSpace roomSpace, XrSpace referenceSpace, XrTime displayTime);
     bool readTriangleMesh(XrSpace space, XrSpace referenceSpace, XrTime displayTime);
     void logRoomLayout(XrSpace roomSpace);
@@ -87,6 +103,8 @@ private:
     XrInstance instance_ = XR_NULL_HANDLE;
     XrSession session_ = XR_NULL_HANDLE;
 
+    PFN_xrDiscoverSpacesMETA discoverSpaces_ = nullptr;
+    PFN_xrRetrieveSpaceDiscoveryResultsMETA retrieveDiscoveryResults_ = nullptr;
     PFN_xrQuerySpacesFB querySpaces_ = nullptr;
     PFN_xrRetrieveSpaceQueryResultsFB retrieveSpaceQueryResults_ = nullptr;
     PFN_xrGetSpaceComponentStatusFB getSpaceComponentStatus_ = nullptr;
@@ -97,9 +115,13 @@ private:
     PFN_xrGetSpaceRoomLayoutFB getSpaceRoomLayout_ = nullptr;
 
     RoomMeshData mesh_;
-    std::vector<XrSpace> pendingSpaces_;   // spaces waiting for a component to enable
-    bool queryStarted_ = false;
+    std::vector<PendingSpace> pendingSpaces_;
+    std::vector<Query> queries_;
+    int activeQuery_ = -1;
+    unsigned nextRoute_ = 0;
+    bool ready_ = false;
+    bool exhaustedLogged_ = false;
     bool hasRoomMesh_ = false;
-    bool permissionDenied_ = false;
     const char* status_ = "no room scan found (fallback scene)";
 };
+

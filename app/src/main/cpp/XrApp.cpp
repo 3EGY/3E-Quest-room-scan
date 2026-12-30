@@ -9,10 +9,6 @@
 
 namespace {
 
-// How long to wait before asking the runtime for the room again, in case the
-// user has not answered the spatial data permission dialog yet.
-constexpr XrTime kPermissionRetryDelayNs = 10LL * 1000 * 1000 * 1000;
-
 bool HasExtension(const std::vector<XrExtensionProperties>& available, const char* name) {
     for (const auto& extension : available) {
         if (std::strcmp(extension.extensionName, name) == 0) {
@@ -75,7 +71,7 @@ bool XrApp::initialize(android_app* app) {
 
     LOGI("Step 7/7: preparing the room loader and the controllers");
     roomMesh_.initialize(instance_, session_, roomMeshExtension_, triangleMeshExtension_,
-                         sceneQueryExtension_);
+                         sceneQueryExtension_, sceneDiscoveryExtension_);
 
     // Input is optional: the scene still renders without controllers.
     if (!player_.initialize(instance_, session_, referenceSpace_)) {
@@ -214,6 +210,7 @@ bool XrApp::createInstance() {
     const OptionalExtension optionalExtensions[] = {
         {XR_FB_SPATIAL_ENTITY_EXTENSION_NAME, &spatialEntityExtension_},
         {XR_FB_SPATIAL_ENTITY_QUERY_EXTENSION_NAME, &sceneQueryExtension_},
+        {XR_META_SPATIAL_ENTITY_DISCOVERY_EXTENSION_NAME, &sceneDiscoveryExtension_},
         {XR_FB_SCENE_EXTENSION_NAME, &sceneExtension_},
         {XR_META_SPATIAL_ENTITY_MESH_EXTENSION_NAME, &triangleMeshExtension_},
         {XR_META_SPATIAL_ENTITY_ROOM_MESH_EXTENSION_NAME, &roomMeshExtension_},
@@ -480,11 +477,11 @@ void XrApp::pollEvents() {
                 break;
 
             case XR_TYPE_EVENT_DATA_SPACE_QUERY_RESULTS_AVAILABLE_FB:
+            case XR_TYPE_EVENT_DATA_SPACE_QUERY_COMPLETE_FB:
+            case XR_TYPE_EVENT_DATA_SPACE_DISCOVERY_RESULTS_AVAILABLE_META:
+            case XR_TYPE_EVENT_DATA_SPACE_DISCOVERY_COMPLETE_META:
             case XR_TYPE_EVENT_DATA_SPACE_SET_STATUS_COMPLETE_FB:
-                if (roomMesh_.handleEvent(event, referenceSpace_, lastDisplayTime_)) {
-                    sceneMeshDirty_ = true;
-                    LOGI("Room mesh updated: %s", roomMesh_.status());
-                }
+                roomMesh_.handleEvent(event);
                 break;
 
             default:
@@ -539,24 +536,13 @@ void XrApp::updateSceneMesh(XrTime displayTime) {
         return;
     }
 
-    // One query per session; the loader keeps listening for the answer. If the
-    // headset refused the query because the spatial data permission was not
-    // granted yet, retry a few times: the consent dialog can stay on screen.
-    if (!roomQueryRequested_) {
-        roomQueryRequested_ = true;
-        roomMesh_.requestRoomMesh(referenceSpace_, displayTime);
-    } else if (roomMesh_.permissionFailed() && permissionRetriesLeft_ > 0 &&
-               displayTime >= nextPermissionRetryTime_) {
-        --permissionRetriesLeft_;
-        nextPermissionRetryTime_ = displayTime + kPermissionRetryDelayNs;
-        roomMesh_.prepareRetry();
-        roomQueryRequested_ = false;
-        LOGI("Retrying the room query after the permission dialog (%d tries left)",
-             permissionRetriesLeft_);
+    // Wait for input focus before requesting sensitive scene data.
+    if (sessionState_ == XR_SESSION_STATE_FOCUSED &&
+        roomMesh_.tick(referenceSpace_, displayTime)) {
+        sceneMeshDirty_ = true;
+        LOGI("Room mesh updated: %s", roomMesh_.status());
     }
 
-    // The fallback may already have been uploaded while the query was pending.
-    // A successful asynchronous room event marks the mesh dirty again.
     if (!sceneMeshDirty_) {
         return;
     }
@@ -716,3 +702,4 @@ void XrApp::renderFrame() {
         LOGW("Slow frame: %lld ms", static_cast<long long>(frameMilliseconds));
     }
 }
+

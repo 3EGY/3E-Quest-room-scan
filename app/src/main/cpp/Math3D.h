@@ -40,7 +40,8 @@ inline Mat4 Mat4Perspective(const XrFovf& fov, float nearZ, float farZ) {
     const float tanDown = std::tan(fov.angleDown);
 
     const float width = tanRight - tanLeft;
-    const float height = tanDown - tanUp;
+    // OpenGL ES uses an upward-positive clip-space Y axis.
+    const float height = tanUp - tanDown;
 
     Mat4 out{};
     out.m[0] = 2.0f / width;
@@ -114,3 +115,4 @@ inline XrPosef XrPoseIdentity() {
     pose.orientation.w = 1.0f;
     return pose;
 }
+

@@ -81,9 +81,6 @@ private:
     bool sessionRunning_ = false;
     bool hasSubmittedFrame_ = false;
     bool exitRequested_ = false;
-    bool roomQueryRequested_ = false;
-    int permissionRetriesLeft_ = 3;
-    XrTime nextPermissionRetryTime_ = 0;
     bool usingFallback_ = true;
     bool sceneMeshDirty_ = true;
 
@@ -94,6 +91,7 @@ private:
     // Which of the optional scene extensions the runtime granted.
     bool spatialEntityExtension_ = false;
     bool sceneQueryExtension_ = false;
+    bool sceneDiscoveryExtension_ = false;
     bool sceneExtension_ = false;
     bool triangleMeshExtension_ = false;
     bool roomMeshExtension_ = false;
@@ -109,3 +107,4 @@ private:
     Player player_;
     GpuMesh sceneMesh_;
 };
+
