@@ -22,7 +22,7 @@
 #include "Passthrough.h"
 #include "SceneCapture.h"
 #include "LiveDepthScanner.h"
-#include "ScanWorldLock.h"
+#include "MultiAnchorMap.h"
 #include "ScanBoundary.h"
 #include "Renderer.h"
 #include "RoomMeshLoader.h"
@@ -132,11 +132,10 @@ private:
     Passthrough passthrough_;
     SceneCapture sceneCapture_;
     LiveDepthScanner liveScanner_;
-    ScanWorldLock scanWorldLock_;
+    MultiAnchorMap liveMap_;
     ScanBoundary scanBoundary_;
     RoomMeshLoader roomMesh_;
     Player player_;
     GpuMesh sceneMesh_;
-    GpuMesh livePoints_;
 };
 

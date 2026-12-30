@@ -28,6 +28,11 @@ public:
 
     // Only call within xrBeginFrame / xrEndFrame. Captures at a modest rate.
     bool sample(XrSpace space, XrTime displayTime, const Mat4* cloudFromReference = nullptr);
+    // One shared depth provider, independent target submaps. Limit points added
+    // per sample to the caller's remaining total/chunk budget.
+    bool sampleInto(XrSpace space, XrTime displayTime, ScanPointCloud& target,
+                    const Mat4* cloudFromReference, size_t maxNewPoints,
+                    float maxAnchorRadius);
 
 private:
     bool prepareGpu();

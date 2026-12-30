@@ -34,6 +34,8 @@ public:
     static constexpr size_t kMaxPoints = 300000;
     static constexpr float kVoxelSize = 0.04f; // 4 cm sampling cells, NOT accuracy
 
+    // Diagnostic chunk colors, not semantic labels.
+    void setColor(float r, float g, float b) { color_[0]=r; color_[1]=g; color_[2]=b; }
     bool add(const XrVector3f& p) {
         if (full() || !std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z) ||
             std::abs(p.x) > 10000 || std::abs(p.y) > 10000 || std::abs(p.z) > 10000) return false;
@@ -41,7 +43,7 @@ public:
                       static_cast<int32_t>(std::floor(p.y / kVoxelSize)),
                       static_cast<int32_t>(std::floor(p.z / kVoxelSize))};
         if (!cells_.insert(key).second) return false;
-        vertices_.insert(vertices_.end(), {p.x, p.y, p.z, 0.28f, 1.0f, 0.48f});
+        vertices_.insert(vertices_.end(), {p.x, p.y, p.z, color_[0], color_[1], color_[2]});
         return true;
     }
     void clear() { cells_.clear(); vertices_.clear(); }
@@ -76,6 +78,7 @@ private:
                    (static_cast<uint32_t>(k.z) * 83492791u);
         }
     };
+    float color_[3] = {0.28f, 1.0f, 0.48f};
     std::unordered_set<Key, Hash> cells_;
     std::vector<float> vertices_;
 };

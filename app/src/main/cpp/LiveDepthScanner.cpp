@@ -194,7 +194,7 @@ bool LiveDepthScanner::start() {
         const XrResult removal = removeHands_(provider_, &set);
         LOGI("Depth hand removal: %d", (int)removal);
     }
-    LOGI("LIVE SCAN started/resumed, points=%zu (no Scene Capture)", cloud_.size());
+    LOGI("LIVE SCAN depth provider started/resumed (no Scene Capture)");
     return true;
 }
 
@@ -202,7 +202,7 @@ void LiveDepthScanner::stop() {
     if (!running_) return;
     running_ = false;
     const XrResult result = stopProvider_(provider_);
-    LOGI("LIVE SCAN paused, points=%zu, stop=%d", cloud_.size(), (int)result);
+    LOGI("LIVE SCAN depth provider paused, stop=%d", (int)result);
     if (XR_FAILED(result)) destroyProvider();
 }
 
@@ -275,7 +275,14 @@ bool LiveDepthScanner::readTexture(GLuint texture, int eye) {
 }
 
 bool LiveDepthScanner::sample(XrSpace space, XrTime displayTime, const Mat4* cloudFromReference) {
-    if (!running_ || full() || displayTime < nextSample_) return false;
+    return sampleInto(space, displayTime, cloud_, cloudFromReference,
+                      ScanPointCloud::kMaxPoints - cloud_.size(), 0.0f);
+}
+
+bool LiveDepthScanner::sampleInto(XrSpace space, XrTime displayTime, ScanPointCloud& target,
+                                  const Mat4* cloudFromReference, size_t maxNewPoints,
+                                  float maxAnchorRadius) {
+    if (!running_ || target.full() || maxNewPoints == 0 || displayTime < nextSample_) return false;
     nextSample_ = displayTime + kSampleInterval;
     XrEnvironmentDepthImageAcquireInfoMETA info{XR_TYPE_ENVIRONMENT_DEPTH_IMAGE_ACQUIRE_INFO_META};
     info.space = space;
@@ -305,11 +312,14 @@ bool LiveDepthScanner::sample(XrSpace space, XrTime displayTime, const Mat4* clo
         return false;
     }
     if (!readTexture(textures_[image.swapchainIndex], 0)) return false;
-    const size_t before = cloud_.size();
+    const size_t before = target.size();
+    const auto room = [&]() {
+        return !target.full() && target.size() - before < maxNewPoints;
+    };
     const auto& view = image.views[0];
     // Camera pose and FOV are from the depth image, not the newer display-eye pose.
-    for (int y = 0; y < kReadSize && !cloud_.full(); ++y) {
-        for (int x = 0; x < kReadSize && !cloud_.full(); ++x) {
+    for (int y = 0; y < kReadSize && room(); ++y) {
+        for (int x = 0; x < kReadSize && room(); ++x) {
             const size_t i = (y * kReadSize + x) * 4;
             const uint32_t n = uint32_t(packed_[i]) |
                 (uint32_t(packed_[i+1]) << 8u) | (uint32_t(packed_[i+2]) << 16u);
@@ -323,13 +333,15 @@ bool LiveDepthScanner::sample(XrSpace space, XrTime displayTime, const Mat4* clo
                          m[1]*p.x + m[5]*p.y + m[9]*p.z + m[13],
                          m[2]*p.x + m[6]*p.y + m[10]*p.z + m[14]};
                 }
-                cloud_.add(p);
+                if (maxAnchorRadius > 0.0f &&
+                    p.x*p.x + p.y*p.y + p.z*p.z > maxAnchorRadius*maxAnchorRadius)
+                    continue; // Do not tie faraway geometry to this local anchor.
+                target.add(p);
             }
         }
     }
-    if (++sampleCount_ == 1 || sampleCount_ % 8 == 0 || full())
-        LOGI("LIVE SCAN sample=%u added=%zu total=%zu near=%g far=%g",
-             sampleCount_, cloud_.size() - before, cloud_.size(), image.nearZ, image.farZ);
-    if (full()) LOGW("Live scan point budget reached; capture paused until cleared");
-    return cloud_.size() != before;
+    if (++sampleCount_ == 1 || sampleCount_ % 8 == 0)
+        LOGI("LIVE SCAN sample=%u added=%zu chunkPoints=%zu near=%g far=%g",
+             sampleCount_, target.size() - before, target.size(), image.nearZ, image.farZ);
+    return target.size() != before;
 }

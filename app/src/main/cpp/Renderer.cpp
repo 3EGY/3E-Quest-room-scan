@@ -359,16 +359,14 @@ void Renderer::destroyMesh(GpuMesh& target) {
     target = GpuMesh{};
 }
 
-void Renderer::drawEye(GLuint colorTexture, int32_t width, int32_t height, const GpuMesh& mesh,
-                       const float* viewProjection, float timeSeconds,
-                       MeshDisplayMode mode, bool passthrough) {
+bool Renderer::beginEye(GLuint colorTexture, int32_t width, int32_t height, bool passthrough) {
     if (display_ == EGL_NO_DISPLAY || context_ == EGL_NO_CONTEXT) {
-        return;
+        return false;
     }
     if (eglGetCurrentContext() != context_ &&
         eglMakeCurrent(display_, surface_, surface_, context_) != EGL_TRUE) {
         LOGE("eglMakeCurrent failed in drawEye");
-        return;
+        return false;
     }
 
     setEyeSize(width, height);
@@ -382,6 +380,41 @@ void Renderer::drawEye(GLuint colorTexture, int32_t width, int32_t height, const
     if (passthrough) glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
     else glClearColor(0.01f, 0.01f, 0.03f, 1.0f);
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+
+    return true;
+}
+
+void Renderer::drawPointClouds(GLuint colorTexture, int32_t width, int32_t height,
+                               const std::vector<PointCloudDraw>& clouds,
+                               const Mat4& viewProjection, bool passthrough) {
+    if (!beginEye(colorTexture, width, height, passthrough)) return;
+    if (program_ != 0) {
+        glUseProgram(program_);
+        glEnable(GL_DEPTH_TEST);
+        glDepthMask(GL_TRUE);
+        glEnable(GL_BLEND);
+        glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+        glUniform1f(shadeLocation_, 0.0f);
+        glUniform1f(pulseLocation_, 1.0f);
+        glUniform1f(alphaLocation_, 0.95f);
+        for (const auto& draw : clouds) {
+            if (!draw.mesh || !draw.mesh->valid() || draw.mesh->pointCount <= 0) continue;
+            const Mat4 transform = Mat4Multiply(viewProjection, draw.referenceFromCloud);
+            glUniformMatrix4fv(viewProjectionLocation_, 1, GL_FALSE, transform.m);
+            glBindVertexArray(draw.mesh->vao);
+            glDrawArrays(GL_POINTS, 0, draw.mesh->pointCount);
+        }
+        glDisable(GL_BLEND);
+        glBindVertexArray(0);
+        glUseProgram(0);
+    }
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+}
+
+void Renderer::drawEye(GLuint colorTexture, int32_t width, int32_t height, const GpuMesh& mesh,
+                       const float* viewProjection, float timeSeconds,
+                       MeshDisplayMode mode, bool passthrough) {
+    if (!beginEye(colorTexture, width, height, passthrough)) return;
 
     if (mode == MeshDisplayMode::Hidden || !mesh.valid() || program_ == 0) {
         glBindFramebuffer(GL_FRAMEBUFFER, 0);

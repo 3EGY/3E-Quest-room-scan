@@ -85,7 +85,7 @@ bool XrApp::initialize(android_app* app) {
 
     sceneCapture_.initialize(instance_, session_, sceneCaptureExtension_);
     liveScanner_.initialize(instance_, systemId_, session_, depthExtension_);
-    scanWorldLock_.initialize(instance_, systemId_, session_, spatialEntityExtension_);
+    liveMap_.initialize(instance_, systemId_, session_, spatialEntityExtension_);
     scanBoundary_.initialize(instance_, systemId_, session_, boundaryVisibilityExtension_);
 
     // Input is optional: the scene still renders without controllers.
@@ -103,7 +103,7 @@ void XrApp::shutdown() {
     // session objects, then the instance, then the EGL context.
     if (session_ != XR_NULL_HANDLE) {
         scanBoundary_.restore();
-        scanWorldLock_.reset();
+        liveMap_.reset(renderer_);
         liveScanner_.shutdown();
         sceneCapture_.shutdown();
         passthrough_.shutdown();
@@ -116,7 +116,6 @@ void XrApp::shutdown() {
         sessionRunning_ = false;
 
         renderer_.destroyMesh(sceneMesh_);
-        renderer_.destroyMesh(livePoints_);
         destroySwapchains();
 
         if (referenceSpace_ != XR_NULL_HANDLE) {
@@ -578,7 +577,7 @@ void XrApp::pollEvents() {
             }
 
             case XR_TYPE_EVENT_DATA_SPATIAL_ANCHOR_CREATE_COMPLETE_FB:
-                scanWorldLock_.handle(*reinterpret_cast<const XrEventDataSpatialAnchorCreateCompleteFB*>(&event));
+                liveMap_.handle(*reinterpret_cast<const XrEventDataSpatialAnchorCreateCompleteFB*>(&event));
                 break;
 
             case XR_TYPE_EVENT_DATA_BOUNDARY_VISIBILITY_CHANGED_META:
@@ -749,14 +748,13 @@ void XrApp::applyScanSpaceChanges(XrTime displayTime) {
     // Process only after the reference-space change actually takes effect.
     for (auto it = scanSpaceChanges_.begin(); it != scanSpaceChanges_.end();) {
         if (displayTime < it->changeTime) { ++it; continue; }
-        if (scanWorldLock_.anchored()) {
+        if (liveMap_.hasAnchors()) {
             // The anchor pose is located every frame. Do not also transform
             // anchor-local vertices, regardless of the reference-space event.
             LOGI("LIVE SCAN reference changed; anchor-local points retained");
-        } else if (scanWorldLock_.referenceFallback() && liveScanner_.cloud().size() > 0 && liveTrackingValid_) {
+        } else if (liveMap_.referenceFallback() && liveMap_.totalPoints() > 0 && liveTrackingValid_) {
             if (it->poseValid) {
-                liveScanner_.rebase(it->poseInPreviousSpace);
-                renderer_.uploadPointCloud(liveScanner_.cloud().vertices(), livePoints_);
+                liveMap_.rebaseFallback(it->poseInPreviousSpace, renderer_);
                 LOGI("LIVE SCAN re-aligned to changed reference space");
             } else {
                 liveScanner_.stop();
@@ -783,7 +781,7 @@ void XrApp::updateLiveScan(XrTime displayTime) {
             LOGW("Finish the system capture first, then use the live scan trigger");
         } else if (!liveScanner_.available()) {
             LOGW("LIVE SCAN unavailable on this runtime");
-        } else if (!liveTrackingValid_ || liveScanner_.full()) {
+        } else if (!liveTrackingValid_ || liveMap_.full()) {
             showLiveScan_ = true;
             LOGW("LIVE SCAN cannot append; hold the left trigger to clear");
         } else {
@@ -811,28 +809,21 @@ void XrApp::updateLiveScan(XrTime displayTime) {
             if (leftTriggerSince_ == 0) leftTriggerSince_ = displayTime;
             if (displayTime - leftTriggerSince_ >= 2000000000LL) {
                 leftClearLatched_ = true;
-                liveScanner_.clear();
                 scanBoundary_.restore();
-                scanWorldLock_.reset();
+                liveMap_.reset(renderer_);
                 liveTrackingValid_ = true;
-                renderer_.uploadPointCloud(liveScanner_.cloud().vertices(), livePoints_);
                 LOGI("LIVE SCAN cleared by user");
             }
         } else if (!leftClearLatched_) {
             leftTriggerSince_ = 0;
         }
     }
-    if ((!passthrough_.active() || liveScanner_.full()) && liveScanner_.active())
+    if ((!passthrough_.active() || liveMap_.full()) && liveScanner_.active())
         liveScanner_.stop();
 
     if (showLiveScan_ && liveTrackingValid_ && liveScanner_.active()) {
-        scanWorldLock_.begin(referenceSpace_, displayTime, player_.headPose().position);
-        // Don't capture until the selected anchor is locatable. The fallback
-        // is chosen only before capture starts and never mixed with anchor data.
-        if (scanWorldLock_.usable() &&
-            liveScanner_.sample(referenceSpace_, displayTime,
-                scanWorldLock_.anchored() ? &scanWorldLock_.anchorFromReference() : nullptr))
-            renderer_.uploadPointCloud(liveScanner_.cloud().vertices(), livePoints_);
+        liveMap_.capture(liveScanner_, referenceSpace_, displayTime,
+                         player_.headPose().position, renderer_);
     }
 }
 
@@ -929,7 +920,7 @@ void XrApp::renderFrame() {
 
         if (posesValid) {
             applyScanSpaceChanges(frameState.predictedDisplayTime);
-            scanWorldLock_.locate(referenceSpace_, frameState.predictedDisplayTime);
+            liveMap_.locate(referenceSpace_, frameState.predictedDisplayTime, renderer_);
             player_.setHeadPose(views[0].pose);
             player_.sync(frameState.predictedDisplayTime);
             updateDisplayMode();
@@ -941,6 +932,8 @@ void XrApp::renderFrame() {
 
             const float timeSeconds =
                 static_cast<float>(frameState.predictedDisplayTime) * 1e-9f;
+            const auto liveDraws = showLiveScan_ && liveTrackingValid_
+                ? liveMap_.draws(player_.headPose().position) : std::vector<PointCloudDraw>{};
 
             uint32_t completedEyes = 0;
             for (uint32_t eye = 0; eye < viewCount_; ++eye) {
@@ -967,19 +960,19 @@ void XrApp::renderFrame() {
 
                 const Mat4 view = Mat4ViewFromPose(views[eye].pose);
                 const Mat4 projection = Mat4Perspective(views[eye].fov, 0.05f, 100.0f);
-                Mat4 viewProjection = Mat4Multiply(projection, view);
-                if (showLiveScan_ && scanWorldLock_.located())
-                    viewProjection = Mat4Multiply(viewProjection, scanWorldLock_.referenceFromAnchor());
-
-                // While loading, MR shows only the real room, never a fake grid/cube.
-                const MeshDisplayMode visibleMode = showLiveScan_
-                    ? (liveTrackingValid_ && scanWorldLock_.usable() ? MeshDisplayMode::Wireframe : MeshDisplayMode::Hidden)
-                    : (passthrough_.active() && (usingFallback_ || sceneCapture_.pending() || refreshRequested_)
-                        ? MeshDisplayMode::Hidden : meshDisplayMode_);
-                const GpuMesh& visibleMesh = showLiveScan_ ? livePoints_ : sceneMesh_;
-                renderer_.drawEye(swapchain.textures[imageIndex], swapchain.width,
-                                  swapchain.height, visibleMesh, viewProjection.m, timeSeconds,
-                                  visibleMode, passthrough_.active());
+                const Mat4 viewProjection = Mat4Multiply(projection, view);
+                if (showLiveScan_) {
+                    renderer_.drawPointClouds(swapchain.textures[imageIndex], swapchain.width,
+                        swapchain.height, liveDraws, viewProjection, passthrough_.active());
+                } else {
+                    // While loading, MR shows only the real room, never a fake grid/cube.
+                    const MeshDisplayMode visibleMode =
+                        passthrough_.active() && (usingFallback_ || sceneCapture_.pending() || refreshRequested_)
+                        ? MeshDisplayMode::Hidden : meshDisplayMode_;
+                    renderer_.drawEye(swapchain.textures[imageIndex], swapchain.width,
+                        swapchain.height, sceneMesh_, viewProjection.m, timeSeconds,
+                        visibleMode, passthrough_.active());
+                }
 
                 XrSwapchainImageReleaseInfo releaseInfo{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
                 if (XR_FAILED(xrReleaseSwapchainImage(swapchain.handle, &releaseInfo))) {
@@ -1045,7 +1038,7 @@ void XrApp::renderFrame() {
     // passthrough scan frame; never when fully immersive or tracking is invalid.
     const bool boundaryEligible = endResult == XR_SUCCESS && submitted &&
         sessionState_ == XR_SESSION_STATE_FOCUSED && passthrough_.active() &&
-        showLiveScan_ && liveTrackingValid_ && scanWorldLock_.located() &&
+        showLiveScan_ && liveTrackingValid_ && liveMap_.anyLocated() &&
         !captureLaunchRequested_ && !sceneCapture_.pending();
     scanBoundary_.update(boundaryEligible, frameState.predictedDisplayTime);
 
